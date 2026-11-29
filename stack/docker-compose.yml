@@ -208,6 +208,7 @@ services:
       CLOUD_INBOX_ID: ${GW_CLOUD_INBOX_ID:-0}
       TESTER_QUIET_HOURS: ${GW_TESTER_QUIET_HOURS:-23-8}  # 0-0: testers any time
       AUTO_TESTERS: ${GW_AUTO_TESTERS:-true}  # test env: group members become testers (see watcher.py)
+      DIALOG_EXTRACT: ${GW_DIALOG_EXTRACT:-testers}  # off | testers | all: role, house, apartments from private chats
       TG_INBOX_ID: ${CW_TGU_INBOX_ID:-0}  # tg-userbot's inbox: Telegram groups, offers in Telegram private chats
       DB_PATH: /data/watcher.db
       ORCH_TOKEN: ${ORCH_TOKEN:-}  # events to the orchestrator (events/outbox.py, queue in /data/outbox.db)
@@ -218,6 +219,8 @@ services:
       - ./group-watcher/services.json:/app/services.json:ro
       - ./group-watcher/samples.json:/app/samples.json:ro
       - ./group-watcher/faq.py:/app/faq.py:ro
+      - ./dialog/extract.py:/app/extract.py:ro  # level 1 of the dialog core: role, house, apartments in private chats
+      - ./dialog/samples.json:/app/dialog-samples.json:ro
       - ./kb/pages:/app/kb:ro
       - gw_data:/data
     read_only: true

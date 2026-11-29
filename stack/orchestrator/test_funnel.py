@@ -26,6 +26,12 @@ class Funnel(unittest.TestCase):
         self.assertEqual(f.channel_for({"type": "call.ended", "data": {}}), "CALL_IN")
         self.assertEqual(f.channel_for({"type": "dm.replied", "data": {"channel": "telegram"}}), "TELEGRAM")
 
+    def test_profile_is_card_only(self):
+        ev = {"type": "profile.updated", "data": {"profile": "Роль: председатель ОСИ", "channel": "telegram"}}
+        self.assertIsNone(f.stage_for(ev), "level 1 records facts; the stage is the next level's decision")
+        self.assertEqual(f.channel_for(ev), "TELEGRAM")
+        self.assertEqual(f.note_title(ev), "Со слов человека: Роль: председатель ОСИ")
+
     def test_pick_opportunity(self):
         opps = [{"id": "a", "stage": "OFFERED", "service": "ONLINE_VOTING", "createdAt": "2026-11-01"},
                 {"id": "b", "stage": "LOST", "service": "DISPATCHER", "createdAt": "2026-11-05"},

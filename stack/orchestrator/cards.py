@@ -92,10 +92,20 @@ def upsert_person(ev, channel):
     if house and not (p and p.get("companyId")):
         data["companyId"] = house
     if ev["type"] == "optout":
-        data["optOut"] = True
-    role = (ev.get("data") or {}).get("role")
-    if role and (not p or p.get("residentRole") in (None, "UNKNOWN")):
+        # «стоп» erases what the person said about themselves (group-watcher deletes its copy too); the card itself
+        # stays, marked, so nobody writes to them first again
+        data.update({"optOut": True, "residentRole": "UNKNOWN", "statedHouse": None, "apartments": None})
+    d = ev.get("data") or {}
+    role = d.get("role")
+    # A call's lead fills an unknown role; the person's own words in a private chat (profile.updated, checked by
+    # dialog/extract.py) also correct it, as they correct the house and the apartment count.
+    if role and (not p or p.get("residentRole") in (None, "UNKNOWN") or ev["type"] == "profile.updated"):
         data["residentRole"] = role
+    if ev["type"] == "profile.updated":
+        if d.get("stated_house"):
+            data["statedHouse"] = str(d["stated_house"])[:200]
+        if isinstance(d.get("apartments"), int) and d["apartments"] > 0:
+            data["apartments"] = d["apartments"]
     if p and phone_field(r.get("phone")) and not ((p.get("phones") or {}).get("primaryPhoneNumber")):
         data["phones"] = phone_field(r.get("phone"))
     if p:
@@ -158,10 +168,13 @@ def note_body(ev, old, new):
     lines = []
     if new and new != old:
         lines.append(f"**Стадия:** {old or '—'} → {new}")
-    for k, label in (("quote", "Цитата"), ("text", "Сообщение"), ("note", "Заметка"), ("group", "Группа"),
+    for k, label in (("profile", "Со слов человека"), ("quote", "Цитата"), ("text", "Сообщение"), ("note", "Заметка"), ("group", "Группа"),
                      ("outcome_label", "Итог"), ("callback", "Когда перезвонить"), ("secs", "Длительность, с")):
         if d.get(k):
             lines.append(f"**{label}:** {str(d[k])[:600]}")
+    for f, q in (d.get("quotes") or {}).items():
+        label = {"role": "Роль", "house": "Дом", "apartments": "Квартир"}.get(f, f)
+        lines.append(f"**{label}, дословно:** «{str(q)[:200]}»")
     if d.get("lead"):
         lead = d["lead"]
         lines.append("**Заявка:** " + ", ".join(str(lead[k]) for k in ("role", "house", "apartments", "wants", "name")
@@ -186,6 +199,20 @@ def add_note(ev, person_id, opp_id, old, new):
             {"d": {"noteId": nid, "targetOpportunityId": opp_id}})
 
 
+PROFILE_NOTE = "Со слов человека"  # funnel.note_title of profile.updated
+
+
+def forget_profile_notes(person_id):
+    """Destroy the person's «Со слов человека» notes (their quotes) for good. Returns how many."""
+    d = gql("""query($p: UUID) { noteTargets(filter: {targetPersonId: {eq: $p}}, first: 200) {
+               edges { node { note { id title } } } } }""", {"p": person_id})
+    ids = {e["node"]["note"]["id"] for e in d["noteTargets"]["edges"]
+           if (e["node"].get("note") or {}).get("title", "").startswith(PROFILE_NOTE)}
+    for nid in ids:
+        gql("mutation($id: UUID!) { destroyNote(id: $id) { id } }", {"id": nid})
+    return len(ids)
+
+
 def add_callback_task(ev, person_id):
     d = ev.get("data") or {}
     tid = gql("mutation($d: TaskCreateInput!) { createTask(data: $d) { id } }",
@@ -206,6 +233,8 @@ def apply(ev):
         gql("mutation($id: UUID!, $d: PersonUpdateInput!) { updatePerson(id: $id, data: $d) { id } }",
             {"id": person_id, "d": {"lastOutcome": f"{d.get('campaign_title') or d['campaign']}: "
                                                    f"{d.get('outcome_label') or d['outcome']}"[:200]}})
+    if ev["type"] == "optout":
+        forget_profile_notes(person_id)
     add_note(ev, person_id, opp_id, old, new)
     if ev["type"] == "call.ended" and d.get("outcome") == "callback":
         add_callback_task(ev, person_id)

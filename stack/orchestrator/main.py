@@ -23,7 +23,8 @@ import review
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("orchestrator")
 TOKEN = os.environ.get("ORCH_TOKEN", "")
-TYPES = ["need.detected", "offer.sent", "dm.replied", "lead.qualified", "lead.handoff", "optout", "call.ended"]
+TYPES = ["need.detected", "offer.sent", "dm.replied", "lead.qualified", "lead.handoff", "optout", "call.ended",
+         "profile.updated"]
 DB = sqlite3.connect(os.environ.get("DB_PATH", "/data/processed.db"), check_same_thread=False, isolation_level=None)
 DB.execute("CREATE TABLE IF NOT EXISTS done (event_id TEXT NOT NULL, role TEXT NOT NULL, at REAL NOT NULL, "
            "PRIMARY KEY (event_id, role))")

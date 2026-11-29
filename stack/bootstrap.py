@@ -778,8 +778,10 @@ def step_seller():
         "split": {"enabled": True, "maxChars": 280, "typingWpm": 200, "minDelayMs": 800, "maxDelayMs": 3500,
                   "maxChunks": 4},
         # group-watcher writes the offer of this conversation here (watcher.py OFFER_ATTR); shown in the prompt.
-        # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 8).
-        "attributeContext": {"conversation": ["salesbot_offer"], "contact": ["salesbot_optout"], "task": []},
+        # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 9).
+        # salesbot_profile: role, house, apartments the person already gave (group-watcher, dialog/extract.py).
+        "attributeContext": {"conversation": ["salesbot_offer"], "contact": ["salesbot_optout", "salesbot_profile"],
+                             "task": []},
         "guardrails": {"enabled": True, "input": {"enabled": False}, "output": {"enabled": False}, "onFailure": "pass",
                        "factualGrounding": {"enabled": True, "action": "revise", "contextMessages": 6,
                                             "sourceTools": ["search_knowledge"], "provider": LLM_PROVIDER,
@@ -1001,6 +1003,7 @@ GW_EMAIL = "offers@salesbot.test"
 GW_URL = "http://group-watcher:8080/chatwoot"
 GW_LABEL = "salesbot-watch"
 OPTOUT_ATTR = "salesbot_optout"
+PROFILE_ATTR = "salesbot_profile"  # watcher.py: role, house, apartments from the person's words
 GW_RUBY = r'''
 require 'json'; require 'securerandom'
 acc = Account.find(ENV.fetch('CW_ACCOUNT_ID').to_i)
@@ -1043,6 +1046,12 @@ def step_group_watcher():
             "attribute_display_type": "checkbox", "attribute_model": "contact_attribute",
             "attribute_description": "Человек написал «стоп»: group-watcher ему не пишет"})
     print(f"  contact attribute '{OPTOUT_ATTR}': HTTP {st}")
+    if not any(d.get("attribute_key") == PROFILE_ATTR for d in defs):
+        st, _ = cw_api("POST", "/custom_attribute_definitions", {
+            "attribute_display_name": "Со слов человека", "attribute_key": PROFILE_ATTR,
+            "attribute_display_type": "text", "attribute_model": "contact_attribute",
+            "attribute_description": "Роль, дом и число квартир из лички, проверенные по словам человека (group-watcher)"})
+    print(f"  contact attribute '{PROFILE_ATTR}': HTTP {st}")
     st, b = cw_api("GET", "/webhooks")
     hooks = (b or {}).get("payload", {}).get("webhooks", []) if isinstance(b, dict) else []
     hook = next((h for h in hooks if h.get("url") == GW_URL), None)

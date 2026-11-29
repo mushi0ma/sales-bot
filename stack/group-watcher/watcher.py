@@ -29,6 +29,11 @@ CLI: watcher.py serve | stats | eval SAMPLES.json (classifier precision/recall o
      | faq (cached group answers) | faq-ask "QUESTION" (what the group would get; caches, posts nothing)
      | faq-off ID (retire a cached answer)
      | events-backfill (replay needs, offers, replies, handoffs, opt-outs into the cards in Twenty; idempotent)
+     | profile CONTACT_ID (what the person said about themselves: role, house, apartments, with quotes)
+     | dialog-eval SAMPLES.json (level 1 with the real model on labelled private-chat snippets)
+
+Private chats (DIALOG_EXTRACT): the person's role, house and apartment count, extracted by dialog/extract.py and
+checked against their own words, go to the contact attribute salesbot_profile (the seller sees it) and the card.
 """
 import hashlib, hmac, json, logging, os, re, sqlite3, statistics, sys, threading, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -93,6 +98,18 @@ AUTO_TESTERS = E("AUTO_TESTERS", "false").lower() == "true"
 # The seller's Chatwoot agent bot (bootstrap.py SELLER_NAME): only its private notes in a person's conversation are
 # a handoff to a manager (seller-prompt.md). Notes of other bots (the support agent) never touch the sales funnel.
 SELLER_BOT = E("SELLER_BOT_NAME", "Продавец e-KNOT (тест)")
+# Level 1 of the dialog core (dialog/extract.py): role, house and apartments from the person's private messages,
+# checked by code, kept per contact, shown to the seller (contact attribute PROFILE_ATTR, bootstrap.py
+# attributeContext) and on the card (event profile.updated). off | testers (contacts the seller answers in the test
+# env) | all. The dialog is read DIALOG_DEBOUNCE_SECONDS after the person's last message (a quick burst is one call),
+# so that the facts land before the seller's own debounce (bootstrap.py SELLER_DEBOUNCE) builds its reply.
+DIALOG_EXTRACT = E("DIALOG_EXTRACT", "testers")
+DIALOG_DEBOUNCE = float(E("DIALOG_DEBOUNCE_SECONDS", "1.5"))
+PROFILE_ATTR = "salesbot_profile"
+# agents reads contact attributes from its own mirror, refreshed only by its bot's webhooks. A change of a conversation
+# attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
+# profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
+PROFILE_STAMP_ATTR = "salesbot_profile_at"
 MAX_SKEW = 300
 
 log = logging.getLogger("group-watcher")
@@ -109,6 +126,9 @@ def load_catalog(path=CATALOG_PATH):
 CATALOG = load_catalog()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off sys.path
 import faq as faqmod  # noqa: E402
+
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dialog"))  # repo layout; /app in the image
+import extract as dialogx  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
 # lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
@@ -153,6 +173,9 @@ CREATE TABLE IF NOT EXISTS needs (
 );
 CREATE TABLE IF NOT EXISTS optout (contact_id INTEGER PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS testers (contact_id INTEGER PRIMARY KEY, at REAL NOT NULL);  -- TESTER_ATTR seen or set
+-- dialog/extract.py: what the person said about themselves ({field: {value, quote, message_id}}), deleted on «стоп»
+CREATE TABLE IF NOT EXISTS profiles (contact_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS dialog_seen (conv_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL);
 """
 
 _db_lock = threading.Lock()
@@ -509,13 +532,14 @@ def opt_out(contact_id, conv_id=None, individual=False):
     x("INSERT OR IGNORE INTO optout (contact_id, at) VALUES (?,?)", (contact_id, time.time()))
     x("DELETE FROM messages WHERE contact_id=?", (contact_id,))
     FAQ.forget_contact(contact_id)
+    forget_profile(contact_id)
     x("UPDATE needs SET status='skipped:optout', quote=NULL WHERE contact_id=? AND status IN ('awaiting','held')",
       (contact_id,))
     cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {OPTOUT_ATTR: True}})
     if individual and conv_id:
         # A public reply from us makes the agent step aside in this chat (a person answered): hand it back, so
         # when the person writes again on their own, the seller answers (it sees salesbot_optout and sells
-        # nothing, seller-prompt.md rule 8). We never write first after «стоп».
+        # nothing, seller-prompt.md rule 9). We never write first after «стоп».
         st, _ = cw("POST", f"/conversations/{conv_id}/messages", {
             "content": "Хорошо, больше не побеспокою. Хорошего дня!"})
         if st not in (200, 201):
@@ -741,6 +765,115 @@ def mark_tester(contact_id):
     log.info("tester contact=%s HTTP %s", contact_id, st)
 
 
+# ---------------------------------------------------------------- level 1 of the dialog core (dialog/extract.py)
+
+_dialog_due = {}  # conv_id -> (due unix time, {contact_id, inbox_id, name, phone, tries})
+_dialog_lock = threading.Lock()
+
+
+def dialog_wanted(sender, opted_out):
+    if DIALOG_EXTRACT == "off" or opted_out:
+        return False
+    return DIALOG_EXTRACT == "all" or bool((sender.get("custom_attributes") or {}).get(TESTER_ATTR))
+
+
+def schedule_dialog(conv_id, info, delay=None, retry=False):
+    """(Re)start the conversation's quiet timer: the dialog is read once the person paused. A retry never pushes
+    back a read that a newer message already scheduled."""
+    with _dialog_lock:
+        if not (retry and conv_id in _dialog_due):
+            _dialog_due[conv_id] = (time.time() + (DIALOG_DEBOUNCE if delay is None else delay), info)
+
+
+def due_dialogs(now=None):
+    now = time.time() if now is None else now
+    with _dialog_lock:
+        due = [(c, info) for c, (at, info) in _dialog_due.items() if at <= now]
+        for c, _ in due:
+            del _dialog_due[c]
+    return due
+
+
+def load_profile(contact_id):
+    r = q("SELECT data FROM profiles WHERE contact_id=?", (contact_id,))
+    return json.loads(r[0]["data"]) if r else {}
+
+
+def llm_json(system, user, schema):
+    st, b = _http("POST", f"{LLM_URL}/chat/completions", {
+        "model": LLM_MODEL, "temperature": 0,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "profile", "schema": schema, "strict": True}},
+    }, {"Authorization": f"Bearer {LLM_KEY}"}, timeout=60)
+    if st != 200:
+        raise RuntimeError(f"LLM HTTP {st}: {str(b)[:200]}")
+    return b["choices"][0]["message"]["content"] or "{}"
+
+
+def opted_out(contact_id):
+    return bool(q("SELECT 1 FROM optout WHERE contact_id=?", (contact_id,)))
+
+
+def process_dialog(conv_id, info, call=None):
+    """Read the person's new private messages, extract what they said about themselves, keep what code accepts.
+    Returns the changed fields. Only the person's messages after the last read one are new; the rest is context."""
+    contact_id = info["contact_id"]
+    if opted_out(contact_id):
+        return []
+    st, b = cw("GET", f"/conversations/{conv_id}/messages")
+    if st != 200 or not isinstance(b, dict):
+        raise RuntimeError(f"messages HTTP {st}")
+    turns = dialogx.from_chatwoot(b.get("payload") or [])
+    seen = q("SELECT last_id FROM dialog_seen WHERE conv_id=?", (conv_id,))
+    since = seen[0]["last_id"] if seen else 0
+    new = dialogx.new_person_turns(turns, since)
+    if not new:
+        return []
+    profile, changed = {}, []
+    if dialogx.worth_asking(turns, since):
+        profile, changed = dialogx.extract(turns, since, load_profile(contact_id), call or llm_json)
+    x("INSERT INTO dialog_seen (conv_id, last_id) VALUES (?,?) ON CONFLICT(conv_id) DO UPDATE SET last_id=excluded.last_id",
+      (conv_id, new[-1]["id"]))
+    if not changed or opted_out(contact_id):  # «стоп» may have come during the model call
+        return []
+    x("INSERT OR REPLACE INTO profiles (contact_id, data, updated_at) VALUES (?,?,?)",
+      (contact_id, json.dumps(profile, ensure_ascii=False), time.time()))
+    line = dialogx.summary(profile)
+    st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {PROFILE_ATTR: line}})
+    if st < 300:
+        sst, _ = cw("POST", f"/conversations/{conv_id}/custom_attributes",
+                    {"custom_attributes": {PROFILE_STAMP_ATTR: int(time.time())}, "merge": True})
+        if sst >= 300:
+            log.warning("profile stamp conversation=%s HTTP %s", conv_id, sst)
+    value = lambda f: (profile.get(f) or {}).get("value")
+    emit("profile.updated", contact_id, {
+        "profile": line, "changed": changed, "role": value("role"), "stated_house": value("house"),
+        "apartments": value("apartments"), "quotes": {f: profile[f]["quote"] for f in changed},
+        "cw_conversation_id": conv_id, **channel_of(info.get("inbox_id"))},
+        name=info.get("name"), phone=info.get("phone"), once=f"profile:{conv_id}:{new[-1]['id']}")
+    log.info("profile contact=%s conversation=%s changed=%s attribute HTTP %s", contact_id, conv_id,
+             ",".join(changed), st)
+    return changed
+
+
+def forget_profile(contact_id):
+    x("DELETE FROM profiles WHERE contact_id=?", (contact_id,))
+    st, _ = cw("POST", f"/contacts/{contact_id}/destroy_custom_attributes", {"custom_attributes": [PROFILE_ATTR]})
+    return st
+
+
+def dialog_loop():
+    while True:
+        time.sleep(1)
+        for conv_id, info in due_dialogs():
+            try:
+                process_dialog(conv_id, info)
+            except Exception as e:  # Chatwoot or the model down: try again later, twice, then the next message does
+                log.warning("dialog conversation=%s: %s", conv_id, str(e)[:200])
+                if info.get("tries", 0) < 2:
+                    schedule_dialog(conv_id, dict(info, tries=info.get("tries", 0) + 1), delay=60, retry=True)
+
+
 def intake(p):
     """One Chatwoot message_created payload. Returns what was done, for tests and logs."""
     if p.get("event") != "message_created":
@@ -774,6 +907,10 @@ def intake(p):
         threading.Thread(target=opt_out, args=(sender["id"], conv.get("id"), not group), daemon=True).start()
         return "optout"
     if not group:
+        if conv.get("id") and dialog_wanted(sender, (sender.get("custom_attributes") or {}).get(OPTOUT_ATTR)
+                                            or opted_out(sender["id"])):
+            schedule_dialog(conv["id"], {"contact_id": sender["id"], "inbox_id": conv.get("inbox_id"),
+                                         "name": sender.get("name"), "phone": sender.get("phone_number")})
         offer = q("SELECT service FROM needs WHERE offer_conv_id=? ORDER BY id DESC LIMIT 1", (conv.get("id"),))
         if offer:  # the first answer to our offer moves the card to REPLIED (once per conversation)
             emit("dm.replied", sender["id"], {"service": offer[0]["service"],
@@ -921,6 +1058,45 @@ def stats():
             "send_mode": SEND_MODE}
 
 
+def dialog_evaluate(path):
+    """Level 1 against labelled snippets (dialog/samples.json) with the real model: per field, what was found right,
+    what was missed, what was accepted although it should not have been."""
+    with open(path, encoding="utf-8") as f:
+        samples = json.load(f)["samples"]
+    score = {f: {"ok": 0, "missed": 0, "wrong": 0} for f in dialogx.FIELDS}
+    took = []
+    for s in samples:
+        turns = [{"id": i, "who": "assistant" if who == "a" else "person", "text": t}
+                 for i, (who, t) in enumerate(s["dialog"], 1)]
+        since = s.get("since", 0)
+        raw = []
+        def call(system, user, schema):
+            t0 = time.time()
+            raw.append(llm_json(system, user, schema))
+            took.append(time.time() - t0)
+            return raw[-1]
+        profile, changed = (dialogx.extract(turns, since, s.get("known") or {}, call)
+                            if dialogx.worth_asking(turns, since) else ({}, []))
+        bad = []
+        for f in dialogx.FIELDS:
+            want, got = s["expect"].get(f), (profile.get(f) or {}).get("value") if f in changed else None
+            if want is None and got is None:
+                continue
+            if want is not None and got is not None and (
+                    dialogx.norm(want) in dialogx.norm(str(got)) if f == "house" else got == want):
+                score[f]["ok"] += 1
+                continue
+            score[f]["missed" if got is None else "wrong"] += 1
+            bad.append(f"{f}: want {want!r} got {got!r}")
+        if bad:
+            print(f"#{s['id']} " + "; ".join(bad) + (f"\n    model: {raw[-1][:300]}" if raw else "\n    (gate: no call)"))
+    for f, c in score.items():
+        print(f"{f:11} ok={c['ok']} missed={c['missed']} wrong={c['wrong']}")
+    took.sort()
+    print(f"samples={len(samples)} model={LLM_MODEL} calls={len(took)}"
+          + (f" seconds median={statistics.median(took):.1f} max={took[-1]:.1f}" if took else ""))
+
+
 def evaluate(path):
     """Samples: [{"id": 1, "author": "A", "text": "...", "expect": "service id" | null}, ...]. One batch per 20."""
     samples = json.load(open(path, encoding="utf-8"))
@@ -1058,8 +1234,9 @@ def forget(contact_id):
     x("DELETE FROM needs WHERE contact_id=?", (contact_id,))
     x("DELETE FROM messages WHERE contact_id=?", (contact_id,))
     FAQ.forget_contact(contact_id)
+    pst = forget_profile(contact_id)
     st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {OPTOUT_ATTR: False}})
-    print(f"contact {contact_id}: opt-out, offers and cooldown cleared; Chatwoot attribute HTTP {st}")
+    print(f"contact {contact_id}: opt-out, offers, cooldown and profile cleared; Chatwoot attributes HTTP {st}, {pst}")
 
 
 def main():
@@ -1073,6 +1250,10 @@ def main():
         report(float(sys.argv[2]) if len(sys.argv) == 3 else 1.0)
     elif cmd == "forget" and len(sys.argv) == 3 and sys.argv[2].isdigit():
         forget(int(sys.argv[2]))
+    elif cmd == "dialog-eval" and len(sys.argv) == 3:
+        dialog_evaluate(sys.argv[2])
+    elif cmd == "profile" and len(sys.argv) == 3 and sys.argv[2].isdigit():
+        print(json.dumps(load_profile(int(sys.argv[2])), ensure_ascii=False, indent=2))
     elif cmd == "events-backfill":
         db()
         backfill_events()
@@ -1103,7 +1284,8 @@ def main():
         EVENTS = Outbox(os.path.join(os.path.dirname(DB_PATH), "outbox.db"), "group-watcher").start()
         log.info("events: %s", "on" if EVENTS.enabled else "off (no ORCH_TOKEN)")
         threading.Thread(target=loop, daemon=True).start()
-        log.info("serving :8080 mode=%s label=%s model=%s", SEND_MODE, WATCH_LABEL, LLM_MODEL)
+        threading.Thread(target=dialog_loop, daemon=True).start()
+        log.info("serving :8080 mode=%s label=%s model=%s dialog=%s", SEND_MODE, WATCH_LABEL, LLM_MODEL, DIALOG_EXTRACT)
         ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
     else:
         sys.exit(__doc__)

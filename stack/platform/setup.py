@@ -185,7 +185,8 @@ STAGES = [("NEW", "Потребность замечена", "gray"), ("OFFERED"
           ("LEAD", "Заявка менеджеру", "orange"), ("CUSTOMER", "Подключили", "green"), ("LOST", "Отказ", "red")]
 ROLES = [("CHAIRMAN", "Председатель ОСИ", "purple"), ("COUNCIL", "Член совета дома", "blue"),
          ("UK", "Управляющая компания", "orange"), ("OWNER", "Собственник", "green"),
-         ("TENANT", "Арендатор", "yellow"), ("UNKNOWN", "Не известно", "gray")]
+         ("TENANT", "Арендатор", "yellow"), ("RESIDENT", "Жилец (не уточнил)", "turquoise"),
+         ("UNKNOWN", "Не известно", "gray")]
 
 
 REVIEW_OUTCOMES = [("LEAD", "Заявка", "green"), ("INTERESTED", "Интерес не закрыт", "sky"),
@@ -216,6 +217,9 @@ def model_fields():
         ("person", "lastChannel", "Последний канал", "SELECT", options(CHANNELS)),
         ("person", "lastTouchAt", "Последнее касание", "DATE_TIME", None),
         ("person", "lastOutcome", "Итог обзвона", "TEXT", None),
+        # what the person said in a private chat (dialog/extract.py); the house of the card (Company) is the group
+        ("person", "statedHouse", "Дом со слов", "TEXT", None),
+        ("person", "apartments", "Квартир в доме", "NUMBER", None),
         ("opportunity", "service", "Услуга", "SELECT", options(services())),
         ("opportunity", "source", "Источник", "SELECT", options(CHANNELS)),
         ("opportunity", "needQuote", "Повод", "TEXT", None),

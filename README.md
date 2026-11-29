@@ -46,6 +46,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/group-watcher/services.json` | 7 услуг eknot.me и Аудитор ЖКХ (zhkh.zerde.site): что дают, признаки потребности, текст предложения; из него же база знаний продавца |
 | `stack/voice/` | голосовой агент: входящие звонки, обзвон (`dial.sh`, по списку с повторами `obzvon.py`, поводы в `campaigns.json`), итоги в `voice.db` и в Chatwoot |
 | `stack/agent/` | промпты продавца и бота поддержки, ответы на возражения, справочник УК |
+| `stack/dialog/` | ядро диалога в коде: роль, дом и число квартир из реплик человека в личке, каждый факт проверен его словами (`extract.py`); их видят продавец и карточка |
 | `stack/kb/` | снимки страниц услуг eknot.me; `refresh.py` раз в неделю показывает, что изменилось на сайте |
 | `stack/tg-userbot/` | Telegram через обычный тестовый аккаунт (userbot): личка к продавцу, группы в Chatwoot групповыми диалогами (патч `chatwoot-api-group-messages`), их читает тот же group-watcher |
 | `stack/patches/` | наши патчи к vendor: звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram, эмбеддинги |
@@ -56,10 +57,10 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 15 для продавца |
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage |
 
-Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/events/test_outbox.py`,
+Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
 `stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py` (логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
-распознавания), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
+распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).
 
 Развёртывание и эксплуатация: [docs/SETUP.md](docs/SETUP.md). Открытые задачи: [docs/BACKLOG.md](docs/BACKLOG.md). Секреты только в Google Secret

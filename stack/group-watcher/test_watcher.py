@@ -253,6 +253,75 @@ class Intake(unittest.TestCase):
             w.cw, w.note, w._http, w.campaigns, w.quiet_for = old
         self.assertEqual(sum(1 for c in calls if c[0] == "POST"), 1, "only the first one rang")
 
+class Dialog(unittest.TestCase):
+    """Level 1 of the dialog core in the seller's private chats: what the person said about themselves."""
+
+    def test_extract_keep_show_forget(self):
+        msgs = [{"id": 1, "message_type": 1, "content": "Вы председатель ОСИ?"},
+                {"id": 2, "message_type": 0, "content": "Да, дом на Абая 10, 120 квартир"}]
+        calls, got, prompts = [], [], []
+
+        class Fake:
+            def emit(self, type, contact_id, data=None, **kw):
+                got.append((type, contact_id, data, kw.get("once")))
+
+        def cw(method, path, body=None):
+            calls.append((method, path, body))
+            return (200, {"payload": list(msgs)}) if method == "GET" else (200, {})
+
+        def model(system, user, schema):
+            prompts.append(user)
+            return json.dumps({"role": "CHAIRMAN", "role_quote": "Да", "house": "Абая 10",
+                               "house_quote": "дом на Абая 10", "apartments": 120, "apartments_quote": "120 квартир"},
+                              ensure_ascii=False)
+
+        old = (w.EVENTS, w.cw, w._spawn, w.DIALOG_EXTRACT)
+        w.EVENTS, w.cw, w._spawn, w.DIALOG_EXTRACT = Fake(), cw, (lambda fn, *a: None), "testers"
+        tester = {"id": 31, "name": "Т", "type": "contact", "custom_attributes": {w.TESTER_ATTR: True}}
+        dm = {"event": "message_created", "id": 2, "content": msgs[1]["content"], "message_type": "incoming",
+              "private": False, "sender": tester, "conversation": {"id": 90, "inbox_id": 2, "group_type": "individual"}}
+        try:
+            self.assertEqual(w.intake(dm), "ignored:individual")
+            self.assertEqual(w.due_dialogs(), [], "waits for the person's pause")
+            [(conv, info)] = w.due_dialogs(time.time() + w.DIALOG_DEBOUNCE + 1)
+            self.assertEqual((conv, info["contact_id"]), (90, 31))
+            self.assertEqual(w.process_dialog(conv, info, call=model), ["role", "house", "apartments"])
+            self.assertEqual(calls[-2], ("PATCH", "/contacts/31", {"custom_attributes": {
+                w.PROFILE_ATTR: "Роль: председатель ОСИ; дом: Абая 10; квартир: 120"}}))
+            method, path, body = calls[-1]
+            self.assertEqual((method, path, list(body["custom_attributes"]), body["merge"]),
+                             ("POST", "/conversations/90/custom_attributes", [w.PROFILE_STAMP_ATTR], True),
+                             "the stamp makes Chatwoot send the fresh contact to the seller (conversation_updated)")
+            [(typ, cid, data, once)] = got
+            self.assertEqual((typ, cid, data["role"], data["apartments"], once), ("profile.updated", 31, "CHAIRMAN", 120,
+                                                                                 "profile:90:2"))
+            self.assertEqual(w.process_dialog(conv, info, call=model), [], "nothing new since the last read")
+            msgs.append({"id": 3, "message_type": 0, "content": "Спасибо"})
+            self.assertEqual(w.process_dialog(conv, info, call=model), [])
+            self.assertEqual(len(prompts), 1, "no role, house or number in «Спасибо»: no model call")
+            msgs.append({"id": 4, "message_type": 0, "content": "Ой, квартир 228"})
+            model2 = lambda s, u, sch: json.dumps({"role": "", "role_quote": "", "house": "", "house_quote": "",
+                                                   "apartments": 228, "apartments_quote": "квартир 228"})
+            self.assertEqual(w.process_dialog(conv, info, call=model2), ["apartments"])
+            self.assertEqual(w.load_profile(31)["apartments"]["value"], 228)
+            self.assertEqual(w.load_profile(31)["role"]["value"], "CHAIRMAN", "other fields kept")
+            # not a tester, opted out, or switched off: nothing scheduled
+            for sender, mode in (({**tester, "custom_attributes": {}}, "testers"),
+                                 ({**tester, "custom_attributes": {w.TESTER_ATTR: True, w.OPTOUT_ATTR: True}}, "all"),
+                                 (tester, "off")):
+                w.DIALOG_EXTRACT = mode
+                w.intake(dict(dm, sender=sender))
+                self.assertEqual(w.due_dialogs(time.time() + 3600), [], mode)
+            w.opt_out(31, 90, False)
+            self.assertEqual(w.load_profile(31), {}, "«стоп» deletes what they said")
+            self.assertIn(("POST", "/contacts/31/destroy_custom_attributes", {"custom_attributes": [w.PROFILE_ATTR]}),
+                          calls)
+            self.assertEqual(w.process_dialog(conv, info, call=model), [], "nothing read after «стоп»")
+        finally:
+            w.EVENTS, w.cw, w._spawn, w.DIALOG_EXTRACT = old
+            w.x("DELETE FROM optout WHERE contact_id=31")
+
+
 class GroupAnswers(unittest.TestCase):
     def setUp(self):
         w.x("DELETE FROM faq"); w.x("DELETE FROM group_answers"); w.x("DELETE FROM messages")
