@@ -159,6 +159,14 @@ class Intake(unittest.TestCase):
         finally:
             w.AUTO_TESTERS, w.cw, w._spawn = old
         self.assertEqual(calls, [("PATCH", "/contacts/8", {"custom_attributes": {w.TESTER_ATTR: True}})])
+        self.assertTrue(w.policy_inputs(8, datetime.now(timezone.utc))["tester"])
+        old = (w.cw, w._spawn)
+        w.cw, w._spawn = (lambda method, path, body=None: (200, {})), (lambda fn, *a: None)
+        try:  # AUTO_TESTERS off, the attribute cleared: a resident again from the next message
+            w.intake(self.payload(id=113, sender={"id": 8, "name": "B", "type": "contact", "custom_attributes": {}}))
+        finally:
+            w.cw, w._spawn = old
+        self.assertFalse(w.policy_inputs(8, datetime.now(timezone.utc))["tester"])
 
 
     def test_card_events(self):
@@ -183,20 +191,26 @@ class Intake(unittest.TestCase):
             p = self.payload(id=121, **dm)
             p["conversation"]["id"] = 78  # no offer of ours there
             self.assertEqual(w.intake(p), "ignored:individual")
+            p = self.payload(id=123, private=True, message_type="outgoing", content="Жилец сообщил о протечке",
+                             sender={"id": 3, "type": "agent_bot", "name": "ЖКХ ассистент"}, **dm)
+            p["conversation"]["id"] = 77
+            self.assertNotEqual(w.intake(p), "lead", "another bot's note is not a sale handoff")
             p = self.payload(id=122, private=True, message_type="outgoing", content="Председатель, Астана, 100 кв.",
-                             sender={"id": 1, "type": "agent_bot"}, **dm)
+                             sender={"id": 1, "type": "agent_bot", "name": w.SELLER_BOT}, **dm)
             p["conversation"]["id"] = 77
             p["conversation"]["meta"] = {"sender": {"id": 7, "name": "A"}}
             self.assertEqual(w.intake(p), "lead")
             w.opt_out(7, 77, True)
-            self.assertEqual(handed, [77], "after «стоп» in a DM the seller gets the chat back, to answer later")
+            w.opt_out(7, 77, True)  # «стоп» again after writing on their own
+            self.assertEqual(handed, [77, 77], "after «стоп» in a DM the seller gets the chat back, to answer later")
         finally:
             w.EVENTS, w._spawn, w.cw, w.handback = old
             w.x("DELETE FROM optout WHERE contact_id=7")
             w.x("DELETE FROM needs WHERE message_id=900")
         self.assertEqual(got, [("dm.replied", 7, "online_voting", "reply:77"),
                                ("lead.handoff", 7, "online_voting", "handoff:122"),
-                               ("optout", 7, None, None)])
+                               ("optout", 7, None, "optout:7"), ("optout", 7, None, None)],
+                         "the first opt-out has the backfill's key, a later one is its own event")
 
     def test_call_command(self):
         """/call: only a tester, not after «стоп», a known campaign, in hours, with a free line; then the endpoint."""

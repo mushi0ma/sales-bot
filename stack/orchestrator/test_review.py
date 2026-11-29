@@ -37,6 +37,16 @@ class Review(unittest.TestCase):
         self.assertEqual([t["name"] for t in r["techniques"]], ["empathy"])
         self.assertEqual(len(r["mistakes"]), 5)
 
+    def test_chatwoot_error_is_not_seen(self):
+        old = rv.cw
+        rv.cw = lambda method, path, body=None: (502, "bad gateway")
+        try:
+            self.assertIsNone(rv.messages(991))
+            self.assertIsNone(rv.review_dm({"id": 991}))
+        finally:
+            rv.cw = old
+        self.assertIsNone(rv.last_review(991), "the next sweep tries the dialog again")
+
     def test_dialog_lines(self):
         rv._me[:] = [2]
         msgs = [{"id": 1, "message_type": 1, "sender": {"type": "user", "id": 2}, "content": "Предложение"},

@@ -32,10 +32,43 @@ class Rules(unittest.TestCase):
         self.group_msg(-100, 42)
         self.assertFalse(u.private_allowed(42), "a group that is not allowed does not count")
         u.allow(-100, "group", "Дом 5")
-        self.assertTrue(u.private_allowed(42), "wrote in an allowed group")
+        self.assertTrue(u.seen_in_allowed_group(42))
+        self.assertFalse(u.private_allowed(42), "not classified yet: closed")
+        u.set_private_rule(42, "lead")
+        self.assertTrue(u.private_allowed(42), "a new chat that began through the allowed group")
         self.assertFalse(u.private_allowed(43))
         u.allow(43, "private", "")
         self.assertTrue(u.private_allowed(43), "allowed by the owner")
+
+    def test_personal_chat_stays_closed(self):
+        u.allow(-100, "group", "Дом 5")
+        self.group_msg(-100, 44)
+        u.set_private_rule(44, "personal")
+        self.assertFalse(u.private_allowed(44), "the owner's acquaintance: older history")
+        u.allow(44, "private", "")
+        self.assertTrue(u.private_allowed(44), "until the owner allows it")
+
+    def test_deny_wins_over_group(self):
+        u.allow(-100, "group", "Дом 5")
+        self.group_msg(-100, 45)
+        u.set_private_rule(45, "lead")
+        u.deny(45, private=True)
+        self.assertFalse(u.private_allowed(45), "the owner's deny")
+        u.set_private_rule(45, "lead")
+        self.assertFalse(u.private_allowed(45), "a later classification does not undo it")
+        u.allow(45, "private", "")
+        self.assertTrue(u.private_allowed(45), "allow again")
+
+    def test_saved_messages_never(self):
+        u.ME_ID = 7
+        try:
+            u.allow(-100, "group", "Дом 5")
+            self.group_msg(-100, 7)  # the account's own answer in the group
+            u.set_private_rule(7, "lead")
+            self.assertFalse(u.seen_in_allowed_group(7))
+            self.assertFalse(u.private_allowed(7))
+        finally:
+            u.ME_ID = None
 
     def test_bridge_since(self):
         first = u.bridge_since(-200)

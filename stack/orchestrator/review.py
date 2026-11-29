@@ -220,10 +220,15 @@ def my_user_id():
 
 
 def messages(conv_id, cap=300):
+    """The conversation's messages, oldest first; None when Chatwoot did not answer a page: a partial or empty
+    dialog must not be judged or marked as seen."""
     out, before = [], None
     while len(out) < cap:
         st, b = cw("GET", f"/conversations/{conv_id}/messages" + (f"?before={before}" if before else ""))
-        page = (b or {}).get("payload") or [] if st == 200 and isinstance(b, dict) else []
+        if st != 200 or not isinstance(b, dict):
+            log.warning("messages of conversation %s: HTTP %s, not reviewed now", conv_id, st)
+            return None
+        page = b.get("payload") or []
         if not page:
             break
         out = page + out
@@ -412,7 +417,10 @@ def stage_of(contact_id):
 def review_dm(conv, write=True, prev_fp=None):
     """None when there is nothing (new) to judge: not a dialog yet, or the same lines as the last review."""
     conv_id = conv["id"]
-    lines = dialog_lines(messages(conv_id))
+    msgs = messages(conv_id)
+    if msgs is None:  # Chatwoot is restarting: the next sweep tries again
+        return None
+    lines = dialog_lines(msgs)
     text = numbered(lines)
     fp = hashlib.sha256(text.encode()).hexdigest()[:16]
     if not reviewable(lines) or (prev_fp and fp == prev_fp):

@@ -22,8 +22,11 @@ DEFAULT DENY. The account may be a person's account with personal chats: nothing
 unless the chat was allowed by the account owner. To allow a chat, write `/salesbot allow` in it FROM THIS
 ACCOUNT (in a group, or in a private chat with a tester); `/salesbot deny` revokes, `/salesbot status` reports to
 Saved Messages. The command message is deleted right away. A private chat with someone who wrote in an allowed
-group counts as allowed (as on WhatsApp, where a member of the watched group reaches the seller in private). In a
-group only what is written after it was allowed reaches Chatwoot. Logs carry ids and lengths, never message text.
+group counts as allowed (as on WhatsApp, where a member of the watched group reaches the seller in private), unless
+the chat has messages from before their first message in the group: that is the owner's own acquaintance, and it
+stays private until the owner allows it. `/salesbot deny` in a private chat wins over the group rule. Saved Messages
+is never bridged. In a group only what is written after it was allowed reaches Chatwoot. Logs carry ids and lengths,
+never message text.
 
     python3 -I userbot.py login     # once, interactive: phone, code, 2FA password -> /data/userbot.session
     python3 -I userbot.py run       # the service (default)
@@ -35,6 +38,7 @@ Env: TG_API_ID, TG_API_HASH (my.telegram.org), CW_URL, CW_ACCOUNT_ID, CW_INBOX_I
      MEDIA_MAX_MB (default 20).
 """
 import asyncio, hashlib, hmac, io, json, logging, os, sqlite3, sys, time
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -89,6 +93,9 @@ def init_db():
         CREATE INDEX IF NOT EXISTS msg_map_cw ON msg_map (cw_msg_id);
         -- Since when an allowed group's messages go to Chatwoot.
         CREATE TABLE IF NOT EXISTS group_bridge (chat_id INTEGER PRIMARY KEY, since TEXT NOT NULL);
+        -- A private chat with a member of an allowed group: 'lead' (new, reached us through the group), 'personal'
+        -- (the chat has older history: the owner's acquaintance), 'denied' (the owner's /salesbot deny).
+        CREATE TABLE IF NOT EXISTS private_rules (user_id INTEGER PRIMARY KEY, rule TEXT NOT NULL, at TEXT NOT NULL);
         """)
 
 
@@ -97,9 +104,14 @@ def allowed(chat_id):
         return c.execute("SELECT 1 FROM allowed_chats WHERE chat_id=?", (chat_id,)).fetchone() is not None
 
 
+ME_ID = None  # the account's own user id (Saved Messages), set in run()
+
+
 def allow(chat_id, kind, title):
     with db() as c:
         c.execute("INSERT OR REPLACE INTO allowed_chats VALUES (?,?,?,?)", (chat_id, kind, title, now_iso()))
+        if kind == "private":
+            c.execute("DELETE FROM private_rules WHERE user_id=?", (chat_id,))
         if kind == "group":
             c.execute("INSERT OR REPLACE INTO group_bridge (chat_id, since) VALUES (?,?)", (chat_id, now_iso()))
 
@@ -129,8 +141,40 @@ def tg_msg_of(chat_id, cw_msg_id):
     return r[0] if r else None
 
 
+def deny(chat_id, private):
+    with db() as c:
+        c.execute("DELETE FROM allowed_chats WHERE chat_id=?", (chat_id,))
+        if private:
+            c.execute("INSERT OR REPLACE INTO private_rules VALUES (?,?,?)", (chat_id, "denied", now_iso()))
+
+
+def private_rule(user_id):
+    with db() as c:
+        r = c.execute("SELECT rule FROM private_rules WHERE user_id=?", (user_id,)).fetchone()
+    return r[0] if r else None
+
+
+def set_private_rule(user_id, rule):
+    with db() as c:
+        c.execute("INSERT OR IGNORE INTO private_rules VALUES (?,?,?)", (user_id, rule, now_iso()))
+
+
+def first_group_message_at(user_id):
+    with db() as c:
+        r = c.execute("SELECT MIN(g.sent_at) FROM group_messages g JOIN allowed_chats a ON a.chat_id = g.chat_id "
+                      "WHERE g.sender_id=?", (user_id,)).fetchone()
+    return r[0] if r else None
+
+
 def private_allowed(user_id):
-    return allowed(user_id) or seen_in_allowed_group(user_id)
+    """Allowed by the owner, or a member of an allowed group whose private chat began through the group
+    (classified 'lead' by run()'s classify()). Never Saved Messages, never after the owner's deny."""
+    if user_id == ME_ID:
+        return False
+    rule = private_rule(user_id)
+    if rule == "denied":
+        return False
+    return allowed(user_id) or (rule == "lead" and seen_in_allowed_group(user_id))
 
 
 def contact_source(p):
@@ -153,8 +197,9 @@ def tg_identifier(ident):
 def seen_in_allowed_group(user_id):
     """A member who wrote in an allowed group: Chatwoot may contact them first (outreach)."""
     with db() as c:
-        return c.execute("SELECT 1 FROM group_messages g JOIN allowed_chats a ON a.chat_id = g.chat_id "
-                         "WHERE g.sender_id=? LIMIT 1", (user_id,)).fetchone() is not None
+        return user_id != ME_ID and c.execute(
+            "SELECT 1 FROM group_messages g JOIN allowed_chats a ON a.chat_id = g.chat_id "
+            "WHERE g.sender_id=? LIMIT 1", (user_id,)).fetchone() is not None
 
 
 def now_iso():
@@ -305,6 +350,8 @@ async def run():
     if not await client.is_user_authorized():
         sys.exit("not logged in: run `userbot.py login` once (see SETUP.md)")
     me = await client.get_me()
+    global ME_ID
+    ME_ID = me.id
     log.info("account id=%s username=%s; phone mirror %s; groups to Chatwoot %s", me.id,
              "@" + me.username if me.username else "-", "on" if OPERATOR_TOKEN else "off (no CW_OPERATOR_TOKEN)",
              "on" if OPERATOR_TOKEN and INBOX_ID else "off (no CW_OPERATOR_TOKEN or CW_INBOX_ID)")
@@ -339,6 +386,24 @@ async def run():
                 await client.get_participants(g)
             return await client.get_input_entity(user_id)
 
+    async def classify(user_id):
+        """A member of an allowed group writes to us, or we are to write to them: is their private chat new (a
+        lead) or does it have history from before their first group message (the owner's acquaintance)? Asked
+        of Telegram once per person; on an error nothing is stored and the chat stays closed for now."""
+        if user_id == ME_ID or private_rule(user_id) or allowed(user_id) or not seen_in_allowed_group(user_id):
+            return
+        first = first_group_message_at(user_id)
+        try:
+            older = await client.get_messages(await resolve(user_id), limit=1,
+                                              offset_date=datetime.strptime(first, "%Y-%m-%dT%H:%M:%SZ")
+                                              .replace(tzinfo=timezone.utc))
+        except Exception as e:
+            log.warning("classify user=%s failed: %s", user_id, type(e).__name__)
+            return
+        rule = "personal" if older else "lead"
+        set_private_rule(user_id, rule)
+        log.info("private chat with group member %s: %s", user_id, rule)
+
     @client.on(events.NewMessage(outgoing=True, pattern=rf"^{CMD}\b"))
     async def command(ev):
         arg = (ev.raw_text.split() + ["", ""])[1].lower()
@@ -347,9 +412,8 @@ async def run():
         if arg == "allow":
             allow(ev.chat_id, kind, display_name(chat))
         elif arg == "deny":
-            with db() as c:
-                c.execute("DELETE FROM allowed_chats WHERE chat_id=?", (ev.chat_id,))
-        state = "allowed" if allowed(ev.chat_id) else "not allowed"
+            deny(ev.chat_id, ev.is_private)
+        state = "allowed" if (private_allowed(ev.chat_id) if ev.is_private else allowed(ev.chat_id)) else "not allowed"
         log.info("command %s chat=%s kind=%s -> %s", arg or "?", ev.chat_id, kind, state)
         await ev.delete()
         if arg == "status":
@@ -358,8 +422,10 @@ async def run():
 
     @client.on(events.NewMessage())
     async def message(ev):
-        if ev.out and (ev.raw_text or "").startswith(CMD):
+        if ev.out and (ev.raw_text or "").startswith(CMD) or ev.chat_id == me.id:  # Saved Messages: never
             return
+        if ev.is_private and not ev.out:
+            await classify(ev.chat_id)
         if not (private_allowed(ev.chat_id) if ev.is_private else allowed(ev.chat_id)):
             return
         text = ev.raw_text or ""
@@ -393,16 +459,17 @@ async def run():
         without a caption, bots and channels posting as the group carry nothing group-watcher reads."""
         text = msg.raw_text or ""
         if not (OPERATOR_TOKEN and INBOX_ID) or not text or not isinstance(sender, User) or sender.bot:
-            return
+            return False
         if msg.date.strftime("%Y-%m-%dT%H:%M:%SZ") < bridge_since(chat_id):
-            return
+            return False
         async with group_lock:
             try:
                 mid, conv = await cw.group_message(chat_id, title, msg, sender, text)
-            except Exception as e:
+            except Exception as e:  # backfill posts it again: it has no msg_map row
                 log.error("group to chatwoot: chat=%s msg=%s failed: %s", chat_id, msg.id, e)
-                return
+                return False
         log.info("group to chatwoot: chat=%s msg=%s -> conversation %s message %s", chat_id, msg.id, conv, mid)
+        return True
 
     def store_group(chat_id, title, msg, sender):
         with db() as c:
@@ -414,14 +481,15 @@ async def run():
                  msg.reply_to_msg_id, int(msg.media is not None))).rowcount
 
     async def backfill():
-        """Updates are lost while the service is down or Telegram drops them: read each allowed group's history
-        since it was allowed and store what is missing. At start, then every BACKFILL_EVERY seconds."""
+        """Updates are lost while the service is down or Telegram drops them, and a post to Chatwoot can fail:
+        read each allowed group's history since it was allowed, store what is missing and post to Chatwoot what
+        never reached it (no msg_map row; Chatwoot dedupes by source_id). At start, then every BACKFILL_EVERY s."""
         while True:
             with db() as c:
                 groups = c.execute("SELECT chat_id, title, allowed_at FROM allowed_chats WHERE kind='group'").fetchall()
             for g in groups:
                 since = time.mktime(time.strptime(g["allowed_at"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
-                missing = []
+                missing, posted = [], 0
                 try:
                     async for msg in client.iter_messages(g["chat_id"], limit=500):
                         if msg.date.timestamp() < since:
@@ -429,16 +497,16 @@ async def run():
                         if msg.action is not None or (msg.out and (msg.raw_text or "").startswith(CMD)):
                             continue
                         sender = await msg.get_sender()
-                        if store_group(g["chat_id"], g["title"], msg, sender):
+                        stored = store_group(g["chat_id"], g["title"], msg, sender)
+                        # Our own sends never come back as events: only someone else's message is news.
+                        if not msg.out and (stored or cw_msg_of(g["chat_id"], msg.id) is None):
                             missing.append((msg, sender))
-                    # Our own sends never come back as events: only someone else's missing message is news.
-                    missing = [(m, s) for m, s in missing if not m.out]
                     for msg, sender in reversed(missing):  # oldest first: a reply finds what it answers
-                        await to_chatwoot(g["chat_id"], g["title"], msg, sender)
+                        posted += await to_chatwoot(g["chat_id"], g["title"], msg, sender)
                 except Exception as e:
                     log.error("backfill chat=%s failed: %s", g["chat_id"], type(e).__name__)
-                if missing:
-                    log.warning("backfill chat=%s: %d messages were missing, stored", g["chat_id"], len(missing))
+                if posted:
+                    log.warning("backfill chat=%s: %d messages had not reached Chatwoot, posted", g["chat_id"], posted)
             await asyncio.sleep(BACKFILL_EVERY)
 
     async def mirror(ev, text):
@@ -504,10 +572,11 @@ async def run():
                 queue_for(target).put_nowait((p, content, [], False))
             return web.Response(status=200)
         user_id = target
+        await classify(user_id)
         first_contact = not private_allowed(user_id)
-        if first_contact and not seen_in_allowed_group(user_id):
-            log.warning("webhook: user %s is neither an allowed chat nor a member of an allowed group; not sent",
-                        user_id)
+        if first_contact and (not seen_in_allowed_group(user_id) or private_rule(user_id) != "lead"):
+            log.warning("webhook: user %s is not an allowed chat nor a new contact from an allowed group (%s); "
+                        "not sent", user_id, private_rule(user_id) or "no group")
             return web.Response(status=200)
         attachments = [a for a in (p.get("attachments") or []) if a.get("data_url")]
         if not (content or attachments):

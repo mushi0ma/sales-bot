@@ -90,6 +90,9 @@ TESTER_ATTR = "salesbot_tester"
 # Test environment: whoever writes in a watched group (whose description says a test bot reads it) becomes a tester,
 # so the seller answers them in private without an operator ticking each classmate by hand. Off outside tests.
 AUTO_TESTERS = E("AUTO_TESTERS", "false").lower() == "true"
+# The seller's Chatwoot agent bot (bootstrap.py SELLER_NAME): only its private notes in a person's conversation are
+# a handoff to a manager (seller-prompt.md). Notes of other bots (the support agent) never touch the sales funnel.
+SELLER_BOT = E("SELLER_BOT_NAME", "Продавец e-KNOT (тест)")
 MAX_SKEW = 300
 
 log = logging.getLogger("group-watcher")
@@ -502,6 +505,7 @@ def handle_need(need, mode=None):
 
 
 def opt_out(contact_id, conv_id=None, individual=False):
+    first = not q("SELECT 1 FROM optout WHERE contact_id=?", (contact_id,))
     x("INSERT OR IGNORE INTO optout (contact_id, at) VALUES (?,?)", (contact_id, time.time()))
     x("DELETE FROM messages WHERE contact_id=?", (contact_id,))
     FAQ.forget_contact(contact_id)
@@ -519,7 +523,10 @@ def opt_out(contact_id, conv_id=None, individual=False):
         else:
             handback(conv_id)
     log.info("optout contact=%s", contact_id)
-    emit("optout", contact_id, {"cw_conversation_id": conv_id, "where": "dm" if individual else "group"})
+    # The first opt-out carries the key events-backfill uses for the optout table, so a backfill never replays it;
+    # a later «стоп» (after the person wrote again) is an event of its own.
+    emit("optout", contact_id, {"cw_conversation_id": conv_id, "where": "dm" if individual else "group"},
+         once=f"optout:{contact_id}" if first else None)
 
 
 def operator_command(text):
@@ -750,7 +757,7 @@ def intake(p):
             return "command"
         return "ignored:note"
     if (p.get("private") and sender.get("type") == "agent_bot" and conv.get("group_type") != "group"
-            and conv.get("id")):
+            and conv.get("id") and sender.get("name") == SELLER_BOT):
         # The seller leaves a private note for the manager right before handoff_to_human (seller-prompt.md).
         contact = ((conv.get("meta") or {}).get("sender") or {})
         offer = q("SELECT service FROM needs WHERE offer_conv_id=? ORDER BY id DESC LIMIT 1", (conv["id"],))
@@ -796,8 +803,12 @@ def intake(p):
         _spawn(answer_in_thread, row, reply_to)
     elif FAQ.wants(row):
         _spawn(answer_in_group, row)
+    # The tester policy (30-min cooldown, 08-23) follows the contact's current attribute: cleared, or
+    # AUTO_TESTERS switched off, the person is a resident again from their next message.
     if (sender.get("custom_attributes") or {}).get(TESTER_ATTR) or AUTO_TESTERS:
         x("INSERT OR IGNORE INTO testers (contact_id, at) VALUES (?,?)", (sender["id"], time.time()))
+    else:
+        x("DELETE FROM testers WHERE contact_id=?", (sender["id"],))
     if (AUTO_TESTERS and sender["id"] not in _marked
             and not (sender.get("custom_attributes") or {}).get(TESTER_ATTR)):
         _marked.add(sender["id"])
@@ -976,7 +987,8 @@ def backfill_events():
         if reply:
             queued.append((reply["created_at"], "dm.replied", n["contact_id"], dict(svc, text=(reply.get("content") or "")[:500],
                            cw_conversation_id=n["offer_conv_id"]), n, f"reply:{n['offer_conv_id']}"))
-        hand = next((m for m in msgs if m.get("private") and (m.get("sender") or {}).get("type") == "agent_bot"), None)
+        hand = next((m for m in msgs if m.get("private") and (m.get("sender") or {}).get("type") == "agent_bot"
+                     and (m.get("sender") or {}).get("name") == SELLER_BOT), None)
         if hand:
             queued.append((hand["created_at"], "lead.handoff", n["contact_id"], dict(svc, note=(hand.get("content") or "")[:800],
                            cw_conversation_id=n["offer_conv_id"]), n, f"handoff:{hand['id']}"))

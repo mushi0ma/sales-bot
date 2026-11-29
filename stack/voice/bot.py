@@ -187,11 +187,12 @@ class BrowserSerializer(FrameSerializer):
 # How a call ends, decided in code: the model forgets end_call or keeps the line open after "ок, до свидания".
 # A request to end ("стоп" as a short turn, "положите трубку", "не звоните") hangs up at once; after the agent's
 # goodbye, a closing reply ("ок", "спасибо", "до свидания") hangs up at once and only a real turn keeps the call.
-HANGUP = re.compile(r"(повес\w*|полож\w*|клад\w*|брос\w*)\s+трубк|не\s+звони|больше\s+не\s+звон|отключ(ись|итесь)"
+# Imperatives only: «не звоните», not «мне никто не звонил»; a lone «Всё?» is a question, not a stop.
+HANGUP = re.compile(r"(повес\w*|полож\w*|клад\w*|брос\w*)\s+трубк|не\s+звони(те)?\b|больше\s+не\s+(звони(те)?|надо\s+звонить)\b|отключ(ись|итесь)"
                     r"|заканчива(й|йте)\b|заверш(ай|айте|ите)\s+(звонок|разговор)|отбой", re.I)
-SHORT_STOP = re.compile(r"^\W*(стоп|хватит|всё|все|достаточно|не надо|не нужно)(\W+(стоп|хватит|спасибо|всё|все))*\W*$",
+SHORT_STOP = re.compile(r"^(?![^?]*\?)\W*(стоп|хватит|всё|все|достаточно|не надо|не нужно)(\W+(стоп|хватит|спасибо|всё|все))*\W*$",
                         re.I)
-NO_MORE_CALLS = re.compile(r"не\s+звони|больше\s+не\s+звон|^\W*стоп\W*$", re.I)
+NO_MORE_CALLS = re.compile(r"не\s+звони(те)?\b|больше\s+не\s+(звони(те)?|надо\s+звонить)\b|^\W*стоп\W*$", re.I)
 FAREWELL = re.compile(r"(всего\s+(доброго|хорошего)|до\s+свидания|хорошего\s+(вам\s+)?(дня|вечера)|до\s+связи"
                       r"|сау\s+болыңыз)[\s.!)]*$", re.I)
 BYE_WORDS = re.compile(r"свидани|\bпока\b|всего\s+(доброго|хорошего)|до\s+связи|хорошего\s+(дня|вечера)|сау\s+бол", re.I)

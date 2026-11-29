@@ -1,14 +1,19 @@
 diff --git a/app/controllers/api/v1/accounts/conversations/voice_agent_calls_controller.rb b/app/controllers/api/v1/accounts/conversations/voice_agent_calls_controller.rb
 new file mode 100644
-index 0000000..d7e9747
+index 0000000..224591e
 --- /dev/null
 +++ b/app/controllers/api/v1/accounts/conversations/voice_agent_calls_controller.rb
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,28 @@
 +# salesbot: the voice agent rings the conversation's contact (an outbound call with a media stream, as
-+# stack/voice/dial.sh does from a shell). Who may be called and when is the caller's policy (group-watcher's
-+# `/call` note command); this only places the call. Params: campaign (required), name, key (idempotency).
++# stack/voice/dial.sh does from a shell). Consent is enforced here, for any caller of this route: only a contact
++# who agreed to test (salesbot_tester) and never wrote «стоп» (salesbot_optout). Hours and line/daily caps are the
++# caller's policy (group-watcher's `/call` note command). Params: campaign (required), name, key (idempotency).
 +class Api::V1::Accounts::Conversations::VoiceAgentCallsController < Api::V1::Accounts::Conversations::BaseController
 +  def create
++    consent = @conversation.contact&.custom_attributes || {}
++    return render(json: { error: 'contact is not a tester' }, status: :forbidden) if consent['salesbot_tester'].blank?
++    return render(json: { error: 'contact opted out' }, status: :forbidden) if consent['salesbot_optout'].present?
++
 +    base = ENV.fetch('WHATSAPP_VOICE_AGENT_URL', '')
 +    campaign = params[:campaign].to_s
 +    phone = @conversation.contact&.phone_number.to_s.delete('^0-9')
