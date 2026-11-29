@@ -62,5 +62,5 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 распознавания), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).
 
-Развёртывание, эксплуатация и открытые задачи: [docs/SETUP.md](docs/SETUP.md). Секреты только в Google Secret
+Развёртывание и эксплуатация: [docs/SETUP.md](docs/SETUP.md). Открытые задачи: [docs/BACKLOG.md](docs/BACKLOG.md). Секреты только в Google Secret
 Manager, в репозитории их нет.
