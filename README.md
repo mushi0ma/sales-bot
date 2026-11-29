@@ -8,7 +8,7 @@
 ## Как проверить
 
 - Адрес: https://sales-bot.eknot.kz (Chatwoot, рабочее место оператора; вход выдаётся по запросу).
-- **Группа WhatsApp** (в описании сказано, что сообщения читает бот). Напишите о проблеме дома, например «Половина
+- **Группа WhatsApp или Telegram** (в описании сказано, что сообщения читает бот). Напишите о проблеме дома, например «Половина
   дома не платит взносы, на ремонт крыши денег нет»: за 1–3 минуты бот напишет вам в личку с подходящей услугой.
   Ответьте ему, он продолжит разговор. Вопрос, на который в группе уже ответили («на какой счёт отправлять?»),
   получает этот ответ сразу, у каждого, кто спросит. «стоп» отключает сообщения.
@@ -48,7 +48,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/agent/` | промпты продавца и бота поддержки, ответы на возражения, справочник УК |
 | `stack/kb/` | снимки страниц услуг eknot.me; `refresh.py` раз в неделю показывает, что изменилось на сайте |
 | `stack/tg-userbot/` | Telegram через обычный тестовый аккаунт (userbot): личка к продавцу, группы в Chatwoot групповыми диалогами (патч `chatwoot-api-group-messages`), их читает тот же group-watcher |
-| `stack/patches/` | наши патчи к vendor: звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, эмбеддинги |
+| `stack/patches/` | наши патчи к vendor: звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram, эмбеддинги |
 | `stack/orchestrator/`, `stack/events/` | шина событий: очередь в сервисе-источнике, приём, роли `card` (карточка в Twenty, воронка в `funnel.py`) и `review` (ИИ-аналитик, `review.py`) |
 | `stack/platform.yml`, `stack/platform/` | Twenty, Hatchet, Langfuse и их хранилища; `setup.py`: токены, поля и стадии карточек |
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
@@ -57,7 +57,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/events/test_outbox.py`,
-`stack/orchestrator/test_funnel.py` (логика без сети); на ВМ
+`stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py` (логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
 распознавания), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).

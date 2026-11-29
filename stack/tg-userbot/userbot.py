@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram userbot <-> Chatwoot bridge (plan v2, docs/V2-GROUPS-PLAN.md). TEST DATA ONLY.
+"""Telegram userbot <-> Chatwoot bridge (docs/SETUP.md, «Telegram»). TEST DATA ONLY.
 
 A real Telegram account (MTProto, Telethon), not a bot: residents see a person with a username.
 

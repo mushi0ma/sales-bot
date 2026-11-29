@@ -26,11 +26,11 @@
 | `stack/bootstrap.py` | настройка Chatwoot и agents по шагам (`python3 -I bootstrap.py` без аргументов печатает список) |
 | `stack/litellm/config.yaml` | модели Gemini и жёсткие лимиты rpm/rpd на каждую |
 | `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) только для Chatwoot |
-| `stack/group-watcher/` | потребности в WhatsApp-группах → предложение в личку (путь A), каталог услуг, датасет |
+| `stack/group-watcher/` | потребности в группах WhatsApp и Telegram → ответ в группе, предложение в личку (путь A), каталог услуг, датасет |
 | `stack/agent/` | промпты: бот поддержки (`system-prompt.md`, `knowledge.md`) и продавец (`seller-prompt.md`) |
 | `stack/voice/` | голосовой агент: звонки в WhatsApp и обзвон от имени председателя ОСИ (`dial.sh`, `obzvon.py`, `campaigns.json`) |
 | `stack/tickets/`, `stack/stt/`, `stack/tg-userbot/` | тестовая диспетчерская, распознавание голосовых, Telegram-userbot |
-| `stack/patches/` | наши патчи к vendor: эмбеддинги agents, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream` |
+| `stack/patches/` | наши патчи к vendor: эмбеддинги agents, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
 | `stack/tests/` | сценарии через настоящий конвейер agents: бот поддержки и `--seller` |
 
 ## Что нужно на ноутбуке
@@ -148,8 +148,8 @@ group-watcher.
 
 Привязка inbox: один inbox = один агент. WhatsApp-номер (Chatwoot inbox 2) привязан к продавцу:
 `python3 -I bootstrap.py bind-cw 2 seller`, inbox «Telegram (userbot)» тоже (`bootstrap.py tg-userbot` делает это
-сам). Автоназначение в inbox должно
-быть выключено (`bind-cw` делает это сам), иначе Chatwoot назначает диалог оператору и бот молчит (`taken_over`).
+сам). Автоназначение в inbox должно быть выключено (`bind-cw` делает это сам), иначе Chatwoot назначает диалог
+оператору и бот молчит (`taken_over`).
 
 ## Оператор и бот
 
@@ -190,7 +190,8 @@ group-watcher.
   день (`GW_DAILY_SEND_CAP`, 20) → режим. Тихие часы 21–09 (Астана): предложение ждёт утра до 14 ч.
 - Тестировщикам (атрибут контакта `salesbot_tester`; при `GW_AUTO_TESTERS=true` его получает каждый, кто пишет в
   тестовой группе) мягче: предложения с 08:00 до 23:00 и пауза 30 минут вместо 7 дней (`TESTER_QUIET_HOURS`,
-  `TESTER_COOLDOWN_MINUTES`). «Стоп» действует так же. Круглосуточно на время тестов: `GW_TESTER_QUIET_HOURS=0-0`
+  `TESTER_COOLDOWN_MINUTES`). «Стоп» действует так же. Сняли атрибут (и `GW_AUTO_TESTERS` выключен): со
+  следующего сообщения человек снова обычный жилец. Круглосуточно на время тестов: `GW_TESTER_QUIET_HOURS=0-0`
   в `stack/.env` и `docker compose up -d --force-recreate group-watcher`; вернуть: удалить строку и пересоздать.
 - Режимы `GW_SEND_MODE`: `auto` отправляет сам; `approve` ждёт оператора (`/offer N` или `/skip N` приватной
   заметкой); `dry` только карточки.
@@ -263,10 +264,7 @@ group-watcher.
 ## Telegram
 
 - **Канал Telegram: userbot** (решение ментора): бот читает группы и пишет в личку от обычного аккаунта, как в
-  WhatsApp. Bot API не используется: 26.11 бота @oknewsales_bot подключили по ошибке и в тот же день убрали
-  (вебхук снят, входящие удалены; 27.11 убраны и остатки: секрет `telegram-bot-token`, шаг `bootstrap.py telegram`,
-  проверка вебхука в Caddy, два патча Chatwoot. Секрет `webhook-secret` ментора остался в Secret Manager, стек его
-  не читает).
+  WhatsApp. Bot API не используется (секрет `webhook-secret` ментора в Secret Manager стек не читает).
 - **Userbot** (`stack/tg-userbot/`, профиль compose `tg-userbot`, Telethon) на тестовом аккаунте (тестовая SIM):
 
   ```
@@ -284,7 +282,9 @@ group-watcher.
     `POST /api/v1/accounts/:id/inboxes/:inbox_id/group_messages` для API-inbox, на общем механизме групп форка).
     В Chatwoot уходит только то, что написано после `/salesbot allow`, история группы не попадает.
   - Ответ group-watcher в групповом диалоге userbot отправляет в группу (реплаем, если это ответ на сообщение);
-    предложение в личку, ответы продавца и оператора отправляет в личку с паузой «печатает…».
+    предложение в личку, ответы продавца и оператора отправляет в личку с паузой «печатает…». Ответ человека на
+    предложение попадает в тот же диалог Chatwoot, где предложение. Сообщение группы, которое не дошло до Chatwoot
+    (Chatwoot перезапускался), userbot досылает при следующей сверке (раз в 5 минут).
   - Запуск: `python3 -I bootstrap.py tg-userbot` (inbox, продавец, группы для group-watcher), затем
     `docker compose up -d group-watcher` и `docker compose --profile tg-userbot up -d --build tg-userbot`.
     Проверка без сети: `python3 -I stack/tg-userbot/test_userbot.py`.
@@ -297,6 +297,7 @@ group-watcher.
 python3 -I stack/group-watcher/test_watcher.py                       # ноутбук, логика без сети
 python3 -I stack/events/test_outbox.py && (cd stack/orchestrator && python3 -I test_funnel.py)   # очередь, воронка
 python3 -I stack/orchestrator/test_review.py                         # аналитик без сети
+python3 -I stack/tg-userbot/test_userbot.py                          # правила доступа userbot
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # бот поддержки, 14 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py --seller'   # продавец, 15 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py eval /app/samples.json'
@@ -337,7 +338,8 @@ ru-RU). Тот же промпт по смыслу, что у продавца, 
   человеком, и помощник ему звонит. `/call` без повода перечисляет поводы. group-watcher звонит только
   тестировщику, не после «стоп», с 08:00 до 23:00, при свободной линии и не сверх дневного лимита; ответ
   приходит заметкой в тот же диалог, итог звонка следом. Звонок ставит
-  `POST …/conversations/:id/voice_agent_call` (`stack/patches/chatwoot-voice-agent-dial.patch`).
+  `POST …/conversations/:id/voice_agent_call` (`stack/patches/chatwoot-voice-agent-dial.patch`); сам эндпоинт тоже
+  отказывает контакту без `salesbot_tester` или с `salesbot_optout`, кто бы его ни вызвал.
   Обзвон по списку: `voice/obzvon.py ~/obzvon/<список>.csv votes` (сначала `--dry`). Список `телефон,имя` лежит на
   ВМ вне репозитория (`~/obzvon/`, 600). Один проход, по одному звонку, второй слот остаётся входящим; кто уже
   дал итог, пропускается; не ответил или «перезвоните» звонится снова не раньше чем через 3 часа, всего до 3
@@ -348,7 +350,7 @@ ru-RU). Тот же промпт по смыслу, что у продавца, 
 
 Конец звонка решает код, а не только модель: просьба закончить («стоп» короткой репликой, «положите трубку», «не
 звоните») кладёт трубку сразу, обрывая то, что модель ещё говорит (в обзвоне «стоп» и «не звоните» записываются как
-отказ); после прощания помощника «ок», «спасибо», «до свидания» тоже кладут трубку сразу, звонок продолжает только
+отказ; «мне не звонили» и вопрос «Всё?» звонок не кончают); после прощания помощника «ок», «спасибо», «до свидания» тоже кладут трубку сразу, звонок продолжает только
 новый вопрос или «подождите»; попрощался первым человек: прощание помощника доигрывает, и трубка кладётся; если
 модель попрощалась и забыла `end_call` (или написала его текстом), трубку кладёт код через 5 секунд.
 
@@ -393,7 +395,7 @@ print(c.execute(\"SELECT id, door, round(ended_at-started_at), transcript FROM c
 | `need.detected` | group-watcher | потребность в группе (уверенность от 0.7) |
 | `offer.sent` | group-watcher | предложение ушло в личку |
 | `dm.replied` | group-watcher | первый ответ жильца на наше предложение |
-| `lead.handoff` | group-watcher | продавец оставил менеджеру заметку перед передачей (`seller-prompt.md`) |
+| `lead.handoff` | group-watcher | продавец (бот `SELLER_BOT_NAME`, не любой бот) оставил менеджеру заметку перед передачей |
 | `optout` | group-watcher | «стоп» в группе или в личке |
 | `call.ended` | voice | любой звонок с номера WhatsApp: направление, повод, итог, заявка, когда перезвонить, стенограмма |
 
@@ -402,8 +404,9 @@ print(c.execute(\"SELECT id, door, round(ended_at-started_at), transcript FROM c
 /app/watcher.py events-backfill` (повторный запуск ничего не дублирует).
 
 **ИИ-аналитик** (`orchestrator/review.py`, роль `review`): разбирает каждый законченный разговор. Звонок сразу
-после `call.ended`; личный диалог WhatsApp, когда он затих на 45 минут (`REVIEW_IDLE_MINUTES`, обход раз в 10 минут
-по расписанию Hatchet), и снова, если в нём появились новые реплики. Судья (Gemini Flash под своим лимитом
+после `call.ended`; личный диалог WhatsApp или Telegram, когда он затих на 45 минут (`REVIEW_IDLE_MINUTES`, обход раз в 10 минут
+по расписанию Hatchet), и снова, если в нём появились новые реплики. Сбой Chatwoot при чтении диалога не считается
+разбором: диалог возьмёт следующий обход. Судья (Gemini Flash под своим лимитом
 `gemini-3.8-flash-judge`, 10 в минуту, 300 в день) видит стенограмму, цель разговора, стадию карточки и факты об
 услугах и оценивает 1–5:
 - агента: по делу, точность фактов, выявление потребности, работа с возражениями, договорённость о следующем шаге,
@@ -479,13 +482,18 @@ agents и Twenty (карточки) прямо в бакет,
 - [ ] Путь B (WhatsApp Cloud API): приложение Meta, тестовый номер, шаблоны ru/kk, inbox `whatsapp_cloud`.
 - [x] Голос: итоги обзвона, заявки и стенограммы в Chatwoot (приватная заметка, метки `call`, `lead`).
 - [x] Голос: обзвон по списку с повторами (`voice/obzvon.py`).
+- [ ] Голос: перейти с Gemini Live на каскад (Chirp 3 STT → Gemini Flash → Chirp 3 HD TTS) с этапами разговора в
+  коде (Pipecat Flows). Аудит 28.11: большинство ошибок звонков от модели «речь в речь». На паузе до решения ментора.
 - [ ] Голос: два звонка одновременно на одном аккаунте WhatsApp не проверены; перезвон точно ко времени, которое
-  назвал человек.
+  назвал человек; сценарии обзвона Б1–Б14 не прогонялись.
 - [x] Telegram: личка к продавцу, группы через group-watcher (проверено в тестовой группе 28.11: предложение в
   личку, пауза, ответ на цену, ветка реплаем, «стоп»).
 - [ ] Telegram: Telethon → Kurigram.
 - [x] Карточки жильцов в Twenty из событий group-watcher и голоса; трассы LLM и звонков в Langfuse.
-- [ ] Продавец и бот поддержки пока не шлют свои события (`lead.qualified`), стадия `QUALIFIED` не используется.
+- [ ] Продавец ведёт продажу только промптом: нет этапов в коде (извлечение роли, дома, квартир → стадия →
+  следующий шаг). Отсюда же: события `lead.qualified` нет, стадия `QUALIFIED` не используется.
+- [ ] Из плана v2 (17.11) не сделано: портрет жильца и рейтинг как покупателя, подсказки оператору в личку,
+  проверка качества на казахском.
 - [x] ИИ-аналитик: разбор каждого диалога и звонка (слой 1 самообучения).
 - [ ] Слой 2: оценка оператора `/rate`, сверка судьи с людьми. Слой 3: уроки в плейбук продавца с одобрением.
 - [ ] Проверить восстановление из бэкапа на пустой копии.
