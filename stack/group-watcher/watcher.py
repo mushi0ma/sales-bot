@@ -148,8 +148,11 @@ import check as dialog_check  # noqa: E402
 EVENTS = None
 
 
+_sim = set()  # contacts of tests/live_*.py (identifier sim:...): the run is real, but no card in the CRM
+
+
 def emit(type, contact_id, data=None, **kw):
-    if EVENTS is not None:
+    if EVENTS is not None and contact_id not in _sim:
         try:
             EVENTS.emit(type, contact_id, data, **kw)
         except Exception as e:  # the card is a side channel: never break the group flow for it
@@ -1095,6 +1098,8 @@ def intake(p):
         return "reply"
     if p.get("message_type") != "incoming" or not sender.get("id") or sender.get("type") not in (None, "contact"):
         return "ignored:not_incoming"
+    if str(sender.get("identifier") or "").startswith("sim:"):
+        _sim.add(sender["id"])
     group = conv.get("group_type") == "group"
     if is_stop(text):
         threading.Thread(target=opt_out, args=(sender["id"], conv.get("id"), not group), daemon=True).start()

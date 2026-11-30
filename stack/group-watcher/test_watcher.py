@@ -419,6 +419,28 @@ class ReplyCheck(unittest.TestCase):
             w.cw, w._spawn, w.note = old
 
 
+class Simulated(unittest.TestCase):
+    def test_sim_contacts_make_no_cards(self):
+        got = []
+
+        class Fake:
+            def emit(self, type, contact_id, data=None, **kw):
+                got.append(contact_id)
+
+        old = (w.EVENTS, w._spawn)
+        w.EVENTS, w._spawn = Fake(), (lambda fn, *a: None)
+        try:
+            dm = {"event": "message_created", "id": 7001, "content": "стоп", "message_type": "incoming", "private": False,
+                  "sender": {"id": 77, "type": "contact", "identifier": "sim:abc"},
+                  "conversation": {"id": 700, "group_type": "individual"}}
+            w.intake(dm)
+            w.emit("optout", 77, {})
+            w.emit("optout", 78, {})
+            self.assertEqual(got, [78])
+        finally:
+            w.EVENTS, w._spawn = old
+
+
 class Prune(unittest.TestCase):
     def test_old_processed_messages_go(self):
         now = time.time()

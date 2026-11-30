@@ -8,7 +8,7 @@ labels (handoff), the contact attribute group-watcher writes (level 1), the hand
 
 The contact's identifier is `sim:<random>`, so tg-userbot finds no Telegram user for it and sends nothing anywhere.
 It is a tester (salesbot_tester), and it is deleted at the end with what group-watcher kept about it (`forget`).
-The cards it leaves in Twenty are named «SIM …».
+group-watcher sends no events for `sim:` contacts, so the CRM gets no card.
 
 Step fields (each step is one message of the person, then the run waits for the seller):
   say            the person's message
