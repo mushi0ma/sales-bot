@@ -212,6 +212,31 @@ class Intake(unittest.TestCase):
                                ("optout", 7, None, "optout:7"), ("optout", 7, None, None)],
                          "the first opt-out has the backfill's key, a later one is its own event")
 
+    def test_rate_note(self):
+        """An operator's /rate note goes to the analyst as review.rated; other notes and a bot's /rate do not."""
+        got = []
+
+        class Fake:
+            def emit(self, type, contact_id, data=None, **kw):
+                got.append((type, contact_id, data, kw.get("once")))
+
+        old = w.EVENTS
+        w.EVENTS = Fake()
+        try:
+            dm = dict(group_type="individual", private=True, message_type="outgoing")
+            p = self.payload(id=130, content="/rate 2 обещал сроки", sender={"id": 4, "type": "user", "name": "Оля"},
+                             **dm)
+            p["conversation"].update(id=77, meta={"sender": {"id": 7, "name": "A"}})
+            self.assertEqual(w.intake(p), "rate")
+            p = self.payload(id=131, content="просто заметка", sender={"id": 4, "type": "user"}, **dm)
+            self.assertEqual(w.intake(p), "ignored:note")
+            p = self.payload(id=132, content="/rate 5", sender={"id": 1, "type": "agent_bot", "name": "x"}, **dm)
+            self.assertNotEqual(w.intake(p), "rate", "only a person rates")
+        finally:
+            w.EVENTS = old
+        self.assertEqual(got, [("review.rated", 7, {"cw_conversation_id": 77, "text": "/rate 2 обещал сроки",
+                                                    "message_id": 130, "rater_id": 4, "rater": "Оля"}, "rate:130")])
+
     def test_call_command(self):
         """/call: only a tester, not after «стоп», a known campaign, in hours, with a free line; then the endpoint."""
         calls, notes = [], []

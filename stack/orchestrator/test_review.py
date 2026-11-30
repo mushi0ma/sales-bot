@@ -82,6 +82,49 @@ class Review(unittest.TestCase):
         self.assertEqual(rep["closed_share"], 0.5)
         json.dumps(rep, ensure_ascii=False)
 
+    def test_parse_rate(self):
+        self.assertEqual(rv.parse_rate("/rate 4"), (None, 4, ""))
+        self.assertEqual(rv.parse_rate(" /RATE звонок 2 пообещал сроки\nи ещё"), ("call", 2, "пообещал сроки\nи ещё"))
+        self.assertEqual(rv.parse_rate("/rate переписка 5 отлично"), ("dm", 5, "отлично"))
+        for bad in ["/rate", "/rate 6", "/rate 0", "/rate 4.5", "/rate хорошо", "/rated 4", "rate 4"]:
+            self.assertIsNone(rv.parse_rate(bad), bad)
+
+    def test_rate(self):
+        notes, old = [], (rv.cw, rv.judge_dm_now)
+        rv.cw = lambda method, path, body=None: (notes.append(body["content"]) or (200, {})) if method == "POST" \
+            else (200, {})
+        rv.judge_dm_now = lambda conv_id: None
+        ev = lambda text, rater=4: {"data": {"cw_conversation_id": 50, "text": text, "rater_id": rater, "rater": "Оля"}}
+        try:
+            self.assertIsNone(rv.rate(ev("/rate 3")))
+            self.assertIn("не к чему привязать", notes[-1])
+            self.assertIsNone(rv.rate(ev("/rate отлично")))
+            self.assertTrue(notes[-1].startswith("Формат: /rate"))
+            rv.save("dm", "50", 7, "a", judged(), conv_id=50)                       # score 4.25
+            rv.save("call", "27", 7, None, judged(agent={"relevance": 2, "accuracy": 2, "discovery": 2,
+                                                         "objection_handling": 0, "next_step": 2, "tone": 2,
+                                                         "brevity": 2}), conv_id=50)  # score 2.0
+            self.assertEqual(rv.rate(ev("/rate 2")), {"kind": "call", "ref": "27", "human": 2, "judge": 2.0},
+                             "without a word: the latest review here, the call")
+            self.assertIn("к разбору звонка 27", notes[-1])
+            self.assertEqual(rv.rate(ev("/rate переписка 2 не спросил квартиры"))["judge"], 4.25)
+            self.assertIn("Большое расхождение", notes[-1])
+            rv.rate(ev("/rate переписка 3 подумал ещё"))
+            rv.rate(ev("/rate переписка 4", rater=5))
+        finally:
+            rv.cw, rv.judge_dm_now = old
+        rows = rv.DB.execute("SELECT kind, ref, rater_id, human, comment FROM ratings ORDER BY kind, rater_id").fetchall()
+        self.assertEqual(rows, [("call", "27", 4, 2, ""), ("dm", "50", 4, 3, "подумал ещё"), ("dm", "50", 5, 4, "")],
+                         "a second /rate of the same dialog by the same operator replaces the first")
+        a = rv.agreement(1)
+        self.assertEqual(a["pairs"], 3)
+        self.assertEqual(a["judge_bias"], round(((2.0 - 2) + (4.25 - 3) + (4.25 - 4)) / 3, 2))
+        self.assertEqual(a["within_1"], round(2 / 3, 2))
+        self.assertIn("мало оценок", a["verdict"])
+        self.assertEqual(rv.report(1)["operators"]["pairs"], 3)
+        rv.DB.execute("DELETE FROM ratings")
+        rv.DB.execute("DELETE FROM reviews WHERE conv_id=50")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

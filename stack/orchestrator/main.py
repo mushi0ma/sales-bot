@@ -3,7 +3,8 @@
     producers (group-watcher, voice, ...) --HTTP POST /events--> ingress --Hatchet event--> tasks, each a role:
       card     Twenty: the resident's card, the opportunity's stage by the funnel (funnel.py), the timeline
       review   the analyst (review.py): an LLM judge rates every finished call (call.ended) and, every 10 min,
-               every WhatsApp DM that went quiet; scores to Langfuse, the card and a note in Chatwoot
+               every WhatsApp DM that went quiet; scores to Langfuse, the card and a note in Chatwoot; an operator's
+               /rate (review.rated) is paired with the judge's score (layer 2)
     (next roles subscribe to the same events: advisor hints for the operator, monitoring)
 
 Ingress answers 202 only once Hatchet has the event, so a producer's outbox (events/outbox.py) keeps an event until
@@ -25,6 +26,7 @@ log = logging.getLogger("orchestrator")
 TOKEN = os.environ.get("ORCH_TOKEN", "")
 TYPES = ["need.detected", "offer.sent", "dm.replied", "lead.qualified", "lead.handoff", "optout", "call.ended",
          "profile.updated"]
+OTHER_TYPES = ["review.rated"]  # not about the card: the analyst only
 DB = sqlite3.connect(os.environ.get("DB_PATH", "/data/processed.db"), check_same_thread=False, isolation_level=None)
 DB.execute("CREATE TABLE IF NOT EXISTS done (event_id TEXT NOT NULL, role TEXT NOT NULL, at REAL NOT NULL, "
            "PRIMARY KEY (event_id, role))")
@@ -93,6 +95,18 @@ def review_sweep(_: EmptyModel, ctx: Context) -> dict:
     return {"reviewed": review.sweep()}
 
 
+@hatchet.task(name="review-rated", on_events=["review.rated"], input_validator=Event, retries=2, backoff_factor=4,
+              backoff_max_seconds=120, execution_timeout=timedelta(seconds=240),
+              concurrency=ConcurrencyExpression(expression="input.key", max_runs=1,
+                                                limit_strategy=ConcurrencyLimitStrategy.GROUP_ROUND_ROBIN))
+def review_rated(ev: Event, ctx: Context) -> dict:
+    if done(ev.id, "rate"):
+        return {"skipped": "already rated"}
+    out = review.rate(ev.model_dump())
+    mark(ev.id, "rate")
+    return {"rated": out}
+
+
 class Ingress(BaseHTTPRequestHandler):
     def log_message(self, *a):  # no access log: the path is fixed, bodies carry personal data
         pass
@@ -119,7 +133,7 @@ class Ingress(BaseHTTPRequestHandler):
             ev = Event.model_validate_json(self.rfile.read(min(n, 256 * 1024)))
         except Exception as e:
             return self.reply(400, {"error": str(e)[:300]})
-        if ev.type not in TYPES:
+        if ev.type not in TYPES + OTHER_TYPES:
             return self.reply(422, {"error": f"unknown type {ev.type}"})
         try:
             hatchet.event.push(ev.type, ev.model_dump(), additional_metadata={"event_id": ev.id, "source": ev.source})
@@ -134,8 +148,8 @@ def main():
         raise SystemExit("ORCH_TOKEN and TWENTY_API_KEY are required")
     srv = ThreadingHTTPServer(("0.0.0.0", 8080), Ingress)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("ingress on :8080, roles: card, review")
-    hatchet.worker("orchestrator", slots=4, workflows=[card, review_call, review_sweep]).start()
+    log.info("ingress on :8080, roles: card, review, rate")
+    hatchet.worker("orchestrator", slots=4, workflows=[card, review_call, review_sweep, review_rated]).start()
 
 
 if __name__ == "__main__":

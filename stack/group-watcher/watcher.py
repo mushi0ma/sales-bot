@@ -146,7 +146,7 @@ import check as dialog_check  # noqa: E402
 import tariff as dialog_tariff  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
-# lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
+# lead.handoff, optout; review.rated (an operator's /rate, for the analyst). Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
 EVENTS = None
 
 
@@ -1125,6 +1125,15 @@ def intake(p):
         if re.match(r"^\s*/call\b", text):
             threading.Thread(target=call_command, args=(p,), daemon=True).start()
             return "command"
+        if re.match(r"^\s*/rate\b", text, re.I) and conv.get("id"):
+            # The operator's rating of the analyst's last review here (analyst layer 2): orchestrator/review.py
+            # parses it, pairs it with the judge's score and answers with a note.
+            contact = ((conv.get("meta") or {}).get("sender") or {})
+            emit("review.rated", contact.get("id") or (conv.get("contact_inbox") or {}).get("contact_id"),
+                 {"cw_conversation_id": conv["id"], "text": text[:1000], "message_id": p.get("id"),
+                  "rater_id": sender.get("id"), "rater": sender.get("name")},
+                 name=contact.get("name"), phone=contact.get("phone_number"), once=f"rate:{p.get('id')}")
+            return "rate"
         if text.startswith("/"):
             threading.Thread(target=operator_command, args=(text,), daemon=True).start()
             return "command"

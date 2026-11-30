@@ -12,12 +12,18 @@ Where the review goes: the reviews table (processed.db, for the report), Langfus
 (`dm-<conversation>` / `call-<id>`), the opportunity and the person in Twenty (score fields) and a note
 «Разбор диалога» on the card. The judge never changes the funnel stage: stages move by facts (events) only.
 
+Layer 2, the judge checked by people: an operator writes a private note «/rate 1–5 [звонок|переписка] [комментарий]»
+in Chatwoot (group-watcher passes it on as review.rated). rate() pairs it with the judge's latest review in that
+conversation (a DM that changed since is judged first, so both rate the same dialog), stores the pair (ratings),
+sends operator_score to Langfuse and answers with a note. agreement() tells how far the judge is from people.
+
 CLI, in the orchestrator container:
     python3 review.py dm <conversation id>    the judge's JSON for one DM, writes nothing
     python3 review.py dm <conversation id> --save
     python3 review.py report [days]           averages, techniques that worked, objections, reasons, mistakes
+    python3 review.py agreement [days]        the judge against the operators' /rate
 """
-import base64, hashlib, json, logging, os, sqlite3, statistics, sys, threading, time, urllib.error, urllib.request
+import base64, hashlib, json, logging, os, re, sqlite3, statistics, sys, threading, time, urllib.error, urllib.request
 from collections import Counter
 
 import cards
@@ -47,6 +53,14 @@ DB.execute("""CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINC
   ref TEXT NOT NULL, contact_id INTEGER, fp TEXT, at REAL NOT NULL, score REAL, csat INTEGER,
   outcome TEXT, result TEXT NOT NULL)""")
 DB.execute("CREATE INDEX IF NOT EXISTS reviews_ref ON reviews(kind, ref, id)")
+if "conv_id" not in {c[1] for c in DB.execute("PRAGMA table_info(reviews)")}:  # the Chatwoot conversation, for /rate
+    DB.execute("ALTER TABLE reviews ADD COLUMN conv_id INTEGER")
+    DB.execute("UPDATE reviews SET conv_id=CAST(ref AS INTEGER) WHERE kind IN ('dm','dm-skip')")
+DB.execute("CREATE INDEX IF NOT EXISTS reviews_conv ON reviews(conv_id, id)")
+# One operator's rating of one review; a second /rate of the same dialog by the same operator replaces the first.
+DB.execute("""CREATE TABLE IF NOT EXISTS ratings (id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER NOT NULL,
+  kind TEXT NOT NULL, ref TEXT NOT NULL, conv_id INTEGER, rater_id INTEGER, rater TEXT, human INTEGER NOT NULL,
+  judge REAL, comment TEXT, at REAL NOT NULL, UNIQUE (kind, ref, rater_id))""")
 LOCK = threading.Lock()
 
 # ---------------------------------------------------------------- the rubric
@@ -280,16 +294,16 @@ def last_review(ref):
 
 def mark_seen(ref, fp):
     with LOCK:
-        DB.execute("INSERT INTO reviews (kind, ref, fp, at, result) VALUES ('dm-skip',?,?,?,'{}')",
-                   (str(ref), fp, time.time()))
+        DB.execute("INSERT INTO reviews (kind, ref, fp, at, result, conv_id) VALUES ('dm-skip',?,?,?,'{}',?)",
+                   (str(ref), fp, time.time(), int(ref)))
 
 
-def save(kind, ref, contact_id, fp, r):
+def save(kind, ref, contact_id, fp, r, conv_id=None):
     with LOCK:
-        DB.execute("INSERT INTO reviews (kind, ref, contact_id, fp, at, score, csat, outcome, result) "
-                   "VALUES (?,?,?,?,?,?,?,?,?)", (kind, str(ref), contact_id, fp, time.time(), r["score"],
-                                                  r["client"]["predicted_csat"], r["case"]["outcome"],
-                                                  json.dumps(r, ensure_ascii=False)))
+        DB.execute("INSERT INTO reviews (kind, ref, contact_id, fp, at, score, csat, outcome, result, conv_id) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?)", (kind, str(ref), contact_id, fp, time.time(), r["score"],
+                                                    r["client"]["predicted_csat"], r["case"]["outcome"],
+                                                    json.dumps(r, ensure_ascii=False), conv_id))
 
 
 def to_langfuse(session, r):
@@ -392,7 +406,7 @@ def to_chatwoot(conv_id, kind, r):
 
 def publish(kind, ref, contact, conv_id, fp, r, at):
     session = f"{'call' if kind == 'call' else 'dm'}-{ref}"
-    save(kind, ref, contact.get("id"), fp, r)
+    save(kind, ref, contact.get("id"), fp, r, conv_id)
     for name, fn in (("langfuse", lambda: to_langfuse(session, r)),
                      ("card", lambda: to_card(contact, r, conv_id, kind, session, at)),
                      ("chatwoot", lambda: to_chatwoot(conv_id, kind, r))):
@@ -497,6 +511,147 @@ def sweep():
     return done
 
 
+# ---------------------------------------------------------------- layer 2: the operator's /rate
+
+RATE = re.compile(r"^\s*/rate\s+(?:(звонок|звонка|call|переписк\w*|диалог\w*|dm)\s+)?([1-5])(?![\d.,])\s*(.*)$",
+                  re.I | re.S)
+RATE_HELP = ("Формат: /rate 1–5 [звонок|переписка] [комментарий], например «/rate 2 пообещал сроки, не спросил "
+             "число квартир». Оценивается последний разбор ИИ-аналитика в этом диалоге; «звонок» или «переписка» "
+             "выбирают, какой из них.")
+FAR = 1.5  # |judge - operator| from which a pair goes to the report as a disagreement
+
+
+def parse_rate(text):
+    """(kind: 'call' | 'dm' | None, score 1–5, comment) or None."""
+    m = RATE.match(text or "")
+    if not m:
+        return None
+    which = (m.group(1) or "").lower()
+    kind = "call" if which in ("звонок", "звонка", "call") else ("dm" if which else None)
+    return kind, int(m.group(2)), m.group(3).strip()[:500]
+
+
+def rated_review(conv_id, kind=None):
+    """(id, kind, ref, score, result) of the judge's latest review in this conversation, of the kind if given."""
+    with LOCK:
+        return DB.execute("SELECT id, kind, ref, score, result FROM reviews WHERE conv_id=? AND kind IN ('dm','call') "
+                          + ("AND kind=? " if kind else "") + "ORDER BY id DESC LIMIT 1",
+                          (conv_id, kind) if kind else (conv_id,)).fetchone()
+
+
+def judge_dm_now(conv_id):
+    """The DM as the operator sees it: judged now when its lines changed since the last look (or it was never
+    judged), so that the operator and the judge rate the same dialog. Nothing when it is the same."""
+    st, c = cw("GET", f"/conversations/{conv_id}")
+    if st != 200 or not isinstance(c, dict) or c.get("group_type") == "group":
+        return
+    prev = last_review(conv_id)
+    review_dm(c, prev_fp=prev[0] if prev else None)
+
+
+def save_rating(review, conv_id, rater_id, rater, human, comment):
+    rid, kind, ref, judge_score, _ = review
+    with LOCK:
+        DB.execute("INSERT INTO ratings (review_id, kind, ref, conv_id, rater_id, rater, human, judge, comment, at) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (kind, ref, rater_id) DO UPDATE SET "
+                   "review_id=excluded.review_id, human=excluded.human, judge=excluded.judge, "
+                   "comment=excluded.comment, rater=excluded.rater, at=excluded.at",
+                   (rid, kind, ref, conv_id, rater_id, rater, human, judge_score, comment, time.time()))
+
+
+def rate(ev):
+    """review.rated: one operator's /rate note. Returns the stored pair, or None (bad format, nothing to rate)."""
+    d = ev.get("data") or {}
+    conv_id = d.get("cw_conversation_id")
+    parsed = parse_rate(d.get("text"))
+    if not conv_id:
+        return None
+    if not parsed:
+        note(conv_id, RATE_HELP)
+        return None
+    kind, human, comment = parsed
+    if kind != "call":
+        try:
+            judge_dm_now(conv_id)
+        except Exception as e:  # the judge down: the operator's rating still pairs with the last review
+            log.warning("rate %s: judging the DM now failed: %s", conv_id, str(e)[:200])
+    review = rated_review(conv_id, kind)
+    if not review:
+        note(conv_id, "Оценку не к чему привязать: ИИ-аналитик ещё не разбирал "
+                      + ("звонок" if kind == "call" else "диалог") + " здесь (разбор идёт после разговора: звонок "
+                      "сразу, переписка через 45 минут тишины). " + RATE_HELP)
+        return None
+    save_rating(review, conv_id, d.get("rater_id"), d.get("rater"), human, comment)
+    rid, rkind, ref, judge_score, _ = review
+    session = f"{'call' if rkind == 'call' else 'dm'}-{ref}"
+    if LANGFUSE and LF_AUTH:
+        st, b = http("POST", f"{LANGFUSE}/api/public/scores",
+                     {"sessionId": session, "name": "operator_score", "value": human, "dataType": "NUMERIC",
+                      "source": "API", "comment": f"{d.get('rater') or 'оператор'}: {comment}"[:500]},
+                     {"Authorization": f"Basic {LF_AUTH}"}, timeout=15)
+        if st not in (200, 201):
+            log.warning("langfuse operator_score HTTP %s %s", st, str(b)[:120])
+    what = f"звонка {ref}" if rkind == "call" else "переписки"
+    if judge_score is None:
+        text = f"✅ Оценка оператора {human} из 5 записана к разбору {what}. У судьи общей оценки нет."
+    else:
+        diff = round(judge_score - human, 2)
+        text = (f"✅ Оценка оператора {human} из 5 записана к разбору {what}. Судья поставил {judge_score}, "
+                f"разница {abs(diff)}.")
+        if abs(diff) >= FAR:
+            text += (" Большое расхождение: разбор попадёт в отчёт о согласии судьи с операторами"
+                     + (", комментарий оператора там будет." if comment else
+                        "; комментарий, что судья упустил, поможет его настроить."))
+    note(conv_id, text)
+    log.info("rate %s %s: operator=%s judge=%s", rkind, ref, human, judge_score)
+    return {"kind": rkind, "ref": ref, "human": human, "judge": judge_score}
+
+
+def note(conv_id, text):
+    st, _ = cw("POST", f"/conversations/{conv_id}/messages", {"content": text[:3000], "private": True})
+    if st not in (200, 201):
+        log.warning("note conversation=%s HTTP %s", conv_id, st)
+
+
+def agreement(days=30.0):
+    """The judge against the operators: how many pairs, the mean gap, the judge's bias (above 0: kinder than
+    people), the share within one point, the correlation, and the widest disagreements with the comments."""
+    since = time.time() - days * 86400
+    with LOCK:
+        rows = DB.execute("SELECT r.kind, r.ref, r.rater, r.human, r.judge, r.comment, v.result FROM ratings r "
+                          "JOIN reviews v ON v.id = r.review_id WHERE r.at >= ? AND r.judge IS NOT NULL ORDER BY r.id",
+                          (since,)).fetchall()
+    out = {"days": days, "pairs": len(rows)}
+    if not rows:
+        out["verdict"] = "оценок операторов пока нет"
+        return out
+    h = [x[3] for x in rows]
+    j = [x[4] for x in rows]
+    gaps = [b - a for a, b in zip(h, j)]
+    out.update({
+        "mean_abs_gap": round(statistics.mean(abs(g) for g in gaps), 2),
+        "judge_bias": round(statistics.mean(gaps), 2),
+        "within_1": round(sum(1 for g in gaps if abs(g) <= 1) / len(gaps), 2),
+        "operator_mean": round(statistics.mean(h), 2), "judge_mean": round(statistics.mean(j), 2),
+        "by_rater": dict(Counter(x[2] or "?" for x in rows)),
+    })
+    if len(rows) >= 3 and len(set(h)) > 1 and len(set(j)) > 1:
+        out["correlation"] = round(statistics.correlation(h, j), 2)
+    far = sorted((x for x in rows if abs(x[4] - x[3]) >= FAR), key=lambda x: -abs(x[4] - x[3]))[:10]
+    out["disagreements"] = [{"dialog": f"{'call' if k == 'call' else 'dm'}-{ref}", "operator": hu, "judge": ju,
+                             "comment": cm, "judge_summary": (json.loads(res).get("case") or {}).get("summary", "")}
+                            for k, ref, _, hu, ju, cm, res in far]
+    if len(rows) < 20:
+        out["verdict"] = f"мало оценок для вывода: {len(rows)} из 20"
+    elif out["mean_abs_gap"] <= 0.75 and out["within_1"] >= 0.8:
+        out["verdict"] = "судья согласен с операторами: его оценкам можно доверять"
+    else:
+        out["verdict"] = ("судья расходится с операторами: смотреть disagreements и править JUDGE_PROMPT"
+                          + (" (судья добрее людей)" if out["judge_bias"] >= 0.5 else
+                             " (судья строже людей)" if out["judge_bias"] <= -0.5 else ""))
+    return out
+
+
 # ---------------------------------------------------------------- report
 
 def report(days=7.0):
@@ -508,7 +663,7 @@ def report(days=7.0):
     for kind, ref, score, csat, outcome, result in rows:  # the last review of each dialog counts
         latest[(kind, ref)] = (score, csat, outcome, json.loads(result))
     if not latest:
-        return {"days": days, "dialogs": 0}
+        return {"days": days, "dialogs": 0, "operators": agreement(days)}
     vals = list(latest.values())
     tech = Counter()
     for *_, r in vals:
@@ -538,6 +693,7 @@ def report(days=7.0):
         "sentiment_end": dict(Counter(r["client"].get("sentiment_end") for *_, r in vals)),
         "mistakes": [m for *_, r in vals for m in r["mistakes"]][-10:],
         "lessons": [r.get("lesson") for *_, r in vals if r.get("lesson")][-10:],
+        "operators": agreement(days),
     }
 
 
@@ -548,6 +704,8 @@ if __name__ == "__main__":
         st, c = cw("GET", f"/conversations/{args[1]}")
         c = c if st == 200 and isinstance(c, dict) else sys.exit(f"conversation HTTP {st}")
         print(json.dumps(review_dm(c, write="--save" in args), ensure_ascii=False, indent=2))
+    elif args[:1] == ["agreement"]:
+        print(json.dumps(agreement(float(args[1]) if len(args) > 1 else 30.0), ensure_ascii=False, indent=2))
     elif args[:1] == ["report"]:
         print(json.dumps(report(float(args[1]) if len(args) > 1 else 7.0), ensure_ascii=False, indent=2))
     else:
