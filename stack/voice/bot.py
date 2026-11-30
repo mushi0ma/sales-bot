@@ -23,6 +23,7 @@ from pathlib import Path
 from loguru import logger
 
 from fastapi import FastAPI, WebSocket
+from google.genai.types import EndSensitivity
 from fastapi.responses import FileResponse
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -34,6 +35,7 @@ from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.services.google.gemini_live.llm import GeminiVADParams
 from pipecat.services.google.gemini_live.vertex.llm import GeminiLiveVertexLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
@@ -45,6 +47,12 @@ MODEL = E("VOICE_MODEL", "google/gemini-3.8-live")
 VOICE = E("VOICE_NAME", "Kore")
 # Below the default 1.0: at full temperature the native-audio model drifts mid-call (another timbre, an Indonesian word).
 TEMPERATURE = float(E("VOICE_TEMPERATURE", "0.6"))
+# When the person has finished a turn. Gemini's default ends it at a short pause, so the agent cut in while the
+# person was still thinking («город... Астана»): a turn ends after SILENCE_MS of silence, judged with low sensitivity.
+SILENCE_MS = int(E("VOICE_SILENCE_MS", "1000"))
+END_SENSITIVITY = E("VOICE_END_SENSITIVITY", "low")
+# After «стоп»: the agent's one-line goodbye plays out, then the line closes; at most this long to say it.
+GOODBYE_SECS = float(E("VOICE_GOODBYE_SECS", "6"))
 MAX_CALLS = int(E("MAX_CALLS", "2"))
 MAX_CALL_SECS = int(E("MAX_CALL_SECS", "600"))
 DAILY_CALLS = int(E("DAILY_CALLS", "40"))
@@ -55,6 +63,7 @@ CW_ACCOUNT_ID = E("CW_ACCOUNT_ID", "1")
 CW_TOKEN = E("CW_API_TOKEN", "")
 CW_INBOX_ID = int(E("CW_INBOX_ID", "2"))  # the WhatsApp inbox the test number lives in
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # outbox.py is mounted next to bot.py
+from ending import BYE_WORDS, FAREWELL, NO_MORE_CALLS, is_closing, spoken, wants_hangup  # noqa: E402
 try:
     from outbox import Outbox  # stack/events/outbox.py: call.ended to the orchestrator (the card in Twenty)
     EVENTS = Outbox(str(Path(E("DB_PATH", "/data/voice.db")).with_name("outbox.db")), "voice").start()
@@ -132,6 +141,8 @@ class ConnectorSerializer(FrameSerializer):
     def __init__(self):
         super().__init__()
         self.peer, self.call_id, self.answered, self.ended = None, None, asyncio.Event(), asyncio.Event()
+        self.muted = False  # set once the call is closing: the model hears nothing more and says nothing more
+        self.last_audio = 0.0  # monotonic time the agent's last audio went out (paced in real time by Pipecat)
 
     async def serialize(self, frame: Frame):
         if isinstance(frame, (EndFrame, CancelFrame)):
@@ -139,6 +150,7 @@ class ConnectorSerializer(FrameSerializer):
         if isinstance(frame, InterruptionFrame):
             return json.dumps({"event": "clear"})
         if isinstance(frame, AudioRawFrame) and frame.audio:
+            self.last_audio = time.monotonic()
             return json.dumps({"event": "media", "payload": base64.b64encode(frame.audio).decode()})
         return None
 
@@ -149,6 +161,8 @@ class ConnectorSerializer(FrameSerializer):
             return None
         ev = m.get("event")
         if ev == "media" and m.get("payload"):
+            if self.muted:
+                return None
             return InputAudioRawFrame(audio=base64.b64decode(m["payload"]), sample_rate=16000, num_channels=1)
         if ev == "start":
             self.call_id, self.peer = m.get("call_id"), m.get("peer")
@@ -166,6 +180,7 @@ class BrowserSerializer(FrameSerializer):
         super().__init__()
         self.peer, self.call_id, self.answered, self.ended = "browser", None, asyncio.Event(), asyncio.Event()
         self.answered.set()
+        self.muted, self.last_audio = False, 0.0
 
     async def serialize(self, frame: Frame):
         if isinstance(frame, InterruptionFrame):
@@ -173,53 +188,19 @@ class BrowserSerializer(FrameSerializer):
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             return json.dumps(frame.message)
         if isinstance(frame, AudioRawFrame) and frame.audio:
+            self.last_audio = time.monotonic()
             return frame.audio
         return None
 
     async def deserialize(self, data):
         if isinstance(data, (bytes, bytearray)):
+            if self.muted:
+                return None
             return InputAudioRawFrame(audio=bytes(data), sample_rate=16000, num_channels=1)
         return None
 
 
 # ---------------------------------------------------------------- the call in Chatwoot
-
-# How a call ends, decided in code: the model forgets end_call or keeps the line open after "ок, до свидания".
-# A request to end ("стоп" as a short turn, "положите трубку", "не звоните") hangs up at once; after the agent's
-# goodbye, a closing reply ("ок", "спасибо", "до свидания") hangs up at once and only a real turn keeps the call.
-# Imperatives only: «не звоните», not «мне никто не звонил»; a lone «Всё?» is a question, not a stop.
-HANGUP = re.compile(r"(повес\w*|полож\w*|клад\w*|брос\w*)\s+трубк|не\s+звони(те)?\b|больше\s+не\s+(звони(те)?|надо\s+звонить)\b|отключ(ись|итесь)"
-                    r"|заканчива(й|йте)\b|заверш(ай|айте|ите)\s+(звонок|разговор)|отбой", re.I)
-SHORT_STOP = re.compile(r"^(?![^?]*\?)\W*(стоп|хватит|всё|все|достаточно|не надо|не нужно)(\W+(стоп|хватит|спасибо|всё|все))*\W*$",
-                        re.I)
-NO_MORE_CALLS = re.compile(r"не\s+звони(те)?\b|больше\s+не\s+(звони(те)?|надо\s+звонить)\b|^\W*стоп\W*$", re.I)
-FAREWELL = re.compile(r"(всего\s+(доброго|хорошего)|до\s+свидания|хорошего\s+(вам\s+)?(дня|вечера)|до\s+связи"
-                      r"|сау\s+болыңыз)[\s.!)]*$", re.I)
-BYE_WORDS = re.compile(r"свидани|\bпока\b|всего\s+(доброго|хорошего)|до\s+связи|хорошего\s+(дня|вечера)|сау\s+бол", re.I)
-ACK = {"ок", "окей", "о'кей", "ok", "okay", "хорошо", "ладно", "спасибо", "благодарю", "ага", "угу", "да", "нет",
-       "понятно", "понял", "поняла", "давайте", "взаимно", "и", "вам", "тоже", "ну", "всё", "все", "так", "рахмет",
-       "жақсы", "иә"}
-
-
-def is_closing(text):
-    """A reply after the goodbye that ends the call: a farewell anywhere, or only acknowledgements."""
-    words = re.findall(r"[\w']+", (text or "").lower().replace("’", "'"))
-    return bool(BYE_WORDS.search(text or "")) or (bool(words) and all(w in ACK for w in words))
-
-
-# Gemini Live now and then writes the tool call as text instead of calling it: "<metadata>{command: "end_call"}</metadata>".
-TEXT_CALL = re.compile(r"<metadata>.*?</metadata>|\{\s*command\s*:[^}]*\}", re.S | re.I)
-
-
-def spoken(text):
-    """(what was said, whether the text carried an end_call)."""
-    text = text or ""
-    return TEXT_CALL.sub("", text).strip(), bool(re.search(r"end_call", text))
-
-
-def wants_hangup(text):
-    return bool(HANGUP.search(text or "") or SHORT_STOP.match(text or ""))
-
 
 RESULTS = {"voted": "уже проголосовал", "will_vote": "проголосует", "send_link": "прислать ссылку",
            "will_pay": "оплатит", "paid": "говорит, что оплатил", "dispute": "не согласен с суммой, нужна сверка",
@@ -377,18 +358,27 @@ async def run_call(ws: WebSocket, door: str, serializer, out_rate: int, campaign
         log.info("call=%s outcome %s", call_id, a.get("result"))
         await params.result_callback({"saved": True})
 
-    ending = {"goodbye_at": None, "done": False}
+    ending = {"goodbye_at": None, "done": False, "stop_at": None, "said_bye": asyncio.Event()}
 
-    async def hang_up(why, now=False):
-        """now: the line closes at once, cutting whatever the model is still saying (CancelFrame also sends the
-        hangup). Otherwise what is already said plays out first (EndFrame goes behind the audio)."""
-        if not ending["done"]:
-            ending["done"] = True
-            log.info("call=%s hang up%s: %s", call_id, " now" if now else "", why)
-            if now:
-                await task.cancel(reason=why)
-            else:
-                await task.queue_frame(EndFrame())
+    async def hang_up(why):
+        """The line closes once the agent's last word has gone out. Not by an EndFrame alone: Pipecat's input
+        transport closes the socket as soon as the EndFrame enters the pipeline, and the audio still queued for the
+        output is dropped, which cut the goodbye mid-word. So: stop listening, wait until no audio has gone out for
+        0.7 s (the phone's own buffer plays out), send the connector's hangup, then end the pipeline."""
+        if ending["done"]:
+            return
+        ending["done"] = True
+        serializer.muted = True
+        until = time.monotonic() + 15
+        while time.monotonic() - serializer.last_audio < 0.7 and time.monotonic() < until:
+            await asyncio.sleep(0.1)
+        log.info("call=%s hang up: %s", call_id, why)
+        if door != "browser":
+            try:
+                await ws.send_text(json.dumps({"event": "hangup", "by": "agent"}))
+            except Exception:  # the person already hung up
+                pass
+        await task.queue_frame(EndFrame())
 
     async def after_goodbye(at):
         """The goodbye plays out, then the line closes, unless the person came back with a real turn."""
@@ -400,6 +390,21 @@ async def run_call(ws: WebSocket, door: str, serializer, out_rate: int, campaign
             ending["goodbye_at"] = None
             return
         await hang_up("after the goodbye")
+
+    async def say_goodbye_and_go(why, wait=GOODBYE_SECS):
+        """The person asked to end: the model already answers «Хорошо, до свидания» (prompt rule 7). The line
+        stops listening at once (no second answer, no second goodbye), the goodbye plays out to its last word, and
+        only then the call ends. Before, the line was cut at once and the goodbye with it."""
+        if ending["done"] or ending["stop_at"]:
+            return
+        ending["stop_at"] = time.time()
+        serializer.muted = True
+        log.info("call=%s closing: %s", call_id, why)
+        try:
+            await asyncio.wait_for(ending["said_bye"].wait(), wait)
+        except asyncio.TimeoutError:
+            log.info("call=%s no goodbye in %.1f s", call_id, wait)
+        await hang_up(why)  # after the goodbye's last audio
 
     def goodbye():
         if ending["goodbye_at"] is None:
@@ -438,8 +443,10 @@ async def run_call(ws: WebSocket, door: str, serializer, out_rate: int, campaign
     llm = GeminiLiveVertexLLMService(
         project_id=PROJECT, location=LOCATION,
         system_instruction=prompt_outbound(campaign, name) if campaign else prompt(), tools=tools,
-        settings=GeminiLiveVertexLLMService.Settings(model=MODEL, voice=VOICE, language="ru-RU",
-                                                     temperature=TEMPERATURE))
+        settings=GeminiLiveVertexLLMService.Settings(
+            model=MODEL, voice=VOICE, language="ru-RU", temperature=TEMPERATURE,
+            vad=GeminiVADParams(end_sensitivity=EndSensitivity.END_SENSITIVITY_LOW if END_SENSITIVITY == "low"
+                                else EndSensitivity.END_SENSITIVITY_HIGH, silence_duration_ms=SILENCE_MS)))
     context = LLMContext([{"role": "user", "content": "(человек взял трубку)" if campaign else "(звонок принят)"}],
                          tools)
     agg = LLMContextAggregatorPair(context)
@@ -473,19 +480,26 @@ async def run_call(ws: WebSocket, door: str, serializer, out_rate: int, campaign
                 db.execute("INSERT INTO outcomes (call_id, peer, campaign, result, note, callback, at) "
                            "VALUES (?,?,?,?,?,?,?)", (call_id, serializer.peer, campaign, "refused",
                                                       "попросил закончить звонок", None, time.time()))
-            await hang_up("the person asked to end the call", now=True)
+            asyncio.create_task(say_goodbye_and_go("the person asked to end the call"))
+        elif ending["stop_at"]:
+            return
         elif ending["goodbye_at"] and is_closing(text):
-            await hang_up("the person answered the goodbye", now=True)  # no second goodbye
+            # The model should stay silent here (prompt rule 7); a short «До свидания» back is let through whole.
+            asyncio.create_task(say_goodbye_and_go("the person answered the goodbye", wait=2.5))
 
     @agg.assistant().event_handler("on_assistant_turn_stopped")
     async def _bot(_, message):
         text, called = spoken(message.content)
         await said("bot", text)
+        if ending["stop_at"]:  # closing after «стоп»: this turn is the goodbye (or what was cut by it)
+            if BYE_WORDS.search(text) or FAREWELL.search(text[-80:]) or called:
+                ending["said_bye"].set()
+            return
         if not (FAREWELL.search(text[-80:]) or called):
             return
         last = next((x for x in reversed(transcript) if x["who"] == "user"), None)
         if last and BYE_WORDS.search(last["text"]) and "?" not in last["text"]:
-            await hang_up("the person said goodbye first")  # the farewell plays out, then the line closes
+            asyncio.create_task(hang_up("the person said goodbye first"))  # after the farewell has played out
         else:
             goodbye()  # also when the model said goodbye and forgot end_call
 

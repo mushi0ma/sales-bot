@@ -11,7 +11,8 @@ It is a tester (salesbot_tester), and it is deleted at the end with what group-w
 group-watcher sends no events for `sim:` contacts, so the CRM gets no card.
 
 Step fields (each step is one message of the person, then the run waits for the seller):
-  say            the person's message
+  say            the person's message (may be empty with `attach`)
+  attach         a file in tests/media sent with it, as tg-userbot posts a photo or a voice note
   silence        true: the seller must NOT answer within `wait` seconds (default 15)
   wait           seconds to wait for the first reply (default 60)
   reply_has      list; each item a substring, or a list of alternatives, the step's replies must contain
@@ -39,9 +40,25 @@ def public(path, body):
         return json.load(resp)
 
 
-def public_in(source, conv, text):
-    """The person's message in their conversation, as tg-userbot posts it."""
-    return public(f"/contacts/{source}/conversations/{conv}/messages", {"content": text})
+MIME = {".ogg": "audio/ogg", ".jpg": "image/jpeg", ".png": "image/png", ".pdf": "application/pdf"}
+
+
+def public_in(source, conv, text, attach=None):
+    """The person's message in their conversation, as tg-userbot posts it: JSON, or multipart with a file."""
+    if not attach:
+        return public(f"/contacts/{source}/conversations/{conv}/messages", {"content": text})
+    path = HERE / "media" / attach
+    edge = uuid.uuid4().hex
+    parts = [f'--{edge}\r\nContent-Disposition: form-data; name="content"\r\n\r\n{text}\r\n'.encode()] if text else []
+    parts.append(f'--{edge}\r\nContent-Disposition: form-data; name="attachments[]"; filename="{path.name}"\r\n'
+                 f'Content-Type: {MIME.get(path.suffix, "application/octet-stream")}\r\n\r\n'.encode()
+                 + path.read_bytes() + f"\r\n--{edge}--\r\n".encode())
+    ident = b.stack_env("CW_TGU_INBOX_IDENTIFIER")
+    r = urllib.request.Request(f"http://127.0.0.1:3000/public/api/v1/inboxes/{ident}/contacts/{source}/conversations/"
+                               f"{conv}/messages", b"".join(parts),
+                               {"Content-Type": f"multipart/form-data; boundary={edge}"}, method="POST")
+    with urllib.request.urlopen(r, timeout=30) as resp:
+        return json.load(resp)
 
 
 def messages(conv):
@@ -117,13 +134,14 @@ def run(sc):
     out, ok = [], True
     try:
         for step in sc["steps"]:
-            m = public_in(source, conv, step["say"])
+            m = public_in(source, conv, step.get("say", ""), step.get("attach"))
             got, first = wait_replies(conv, m["id"], step.get("wait", 15 if step.get("silence") else 60),
                                       step.get("silence"))
             errs, text = check_step(step, conv, contact_id, got, first)
             ok &= not errs
             secs = f"{first:4.1f}s" if first is not None else "  —  "
-            out.append(f"  > {step['say']}\n  < [{secs}] {text.replace(chr(10), ' / ')[:400]}"
+            said = step.get("say", "") + (f" [{step['attach']}]" if step.get("attach") else "")
+            out.append(f"  > {said}\n  < [{secs}] {text.replace(chr(10), ' / ')[:400]}"
                        + "".join(f"\n    FAIL {e}" for e in errs))
     finally:
         b.cw_api("DELETE", f"/contacts/{contact_id}")

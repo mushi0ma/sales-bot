@@ -159,6 +159,17 @@ class Extract(unittest.TestCase):
                 {"id": 9, "message_type": 0, "content": None}]
         self.assertEqual([(t["id"], t["who"]) for t in x.from_chatwoot(msgs)], [(5, "assistant"), (7, "person")])
 
+    def test_voice_note(self):
+        heard = {"id": 10, "message_type": 0, "content": "", "attachments": [
+            {"file_type": "audio", "meta": {"transcribed_text": "Я председатель, у нас 120 квартир"}}]}
+        waiting = {"id": 11, "message_type": 0, "content": None, "attachments": [{"file_type": "audio", "meta": {}}]}
+        photo = {"id": 12, "message_type": 0, "content": "Вот объявление", "attachments": [{"file_type": "image"}]}
+        self.assertEqual([t["text"] for t in x.from_chatwoot([heard, waiting, photo])],
+                         ["Я председатель, у нас 120 квартир", "Вот объявление"])
+        self.assertTrue(x.unheard_audio([heard, waiting], 10))
+        self.assertFalse(x.unheard_audio([heard, waiting], 11), "already read")
+        self.assertFalse(x.unheard_audio([heard, photo], 0))
+
     def test_prompt_marks_only_new_person_messages(self):
         t = dialog(("p", "старое"), ("a", "вопрос"), ("p", "новое"))
         _, user = x.build_prompt(t, 1, {"role": {"value": "OWNER"}})

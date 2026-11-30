@@ -282,7 +282,9 @@ class Faq:
             source = "none:hour_cap"
         else:
             vec = self.embed(row["text"])
-            hit, _ = best_match(vec, self.q("SELECT * FROM faq WHERE conv_id=?", (row["conv_id"],)), now)
+            # never quote a person's own answer back to them («Здесь уже отвечали (вы): ...»)
+            hit, _ = best_match(vec, self.q("SELECT * FROM faq WHERE conv_id=? AND COALESCE(author_contact_id, -1) <> ?",
+                                            (row["conv_id"], row.get("contact_id") or -1)), now)
             if hit is not None:
                 self.x("UPDATE faq SET hits=hits+1 WHERE id=?", (hit["id"],))
                 answer, faq_id, source = chat_reply(hit), hit["id"], "chat"

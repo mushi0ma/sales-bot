@@ -64,12 +64,28 @@ def norm(s):
 
 # ---------------------------------------------------------------- the dialog
 
+def message_text(m):
+    """What a Chatwoot message says: its text and the transcription of a voice note (agents writes it into the
+    attachment's meta a few seconds after the message arrives)."""
+    heard = [(a.get("meta") or {}).get("transcribed_text") or "" for a in m.get("attachments") or []]
+    return " ".join(t.strip() for t in [m.get("content") or "", *heard] if t and t.strip())
+
+
+def unheard_audio(messages, since_id):
+    """A person's voice note after since_id that is not transcribed yet: the read waits for it."""
+    return any(m.get("message_type") == 0 and (m.get("id") or 0) > since_id and not m.get("private")
+               and any(a.get("file_type") == "audio" and not (a.get("meta") or {}).get("transcribed_text")
+                       for a in m.get("attachments") or [])
+               for m in messages or [])
+
+
 def from_chatwoot(messages):
     """Chatwoot messages (any order) -> [{"id", "who": "person"|"assistant", "text"}], oldest first. Private notes and
-    activity lines are left out; operators' public messages count as the assistant side (their questions too)."""
+    activity lines are left out; operators' public messages count as the assistant side (their questions too).
+    A voice note counts with its transcription."""
     out = []
     for m in sorted(messages or [], key=lambda m: m.get("id") or 0):
-        text = (m.get("content") or "").strip()
+        text = message_text(m)
         if not text or m.get("private") or m.get("message_type") not in (0, 1, 3):
             continue
         out.append({"id": m["id"], "who": "person" if m["message_type"] == 0 else "assistant", "text": text[:1500]})

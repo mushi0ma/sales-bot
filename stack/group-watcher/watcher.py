@@ -107,6 +107,7 @@ SELLER_BOT = E("SELLER_BOT_NAME", "Продавец e-KNOT (тест)")
 # so that the facts land before the seller's own debounce (bootstrap.py SELLER_DEBOUNCE) builds its reply.
 DIALOG_EXTRACT = E("DIALOG_EXTRACT", "testers")
 DIALOG_DEBOUNCE = float(E("DIALOG_DEBOUNCE_SECONDS", "0.8"))
+AUDIO_RETRY, AUDIO_TRIES = 1.5, 20  # a voice note without its transcription yet: read again every 1.5 s, up to 30 s
 PROFILE_ATTR = "salesbot_profile"
 # agents reads contact attributes from its own mirror, refreshed only by its bot's webhooks. A change of a conversation
 # attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
@@ -868,9 +869,19 @@ def process_dialog(conv_id, info, call=None):
     st, b = cw("GET", f"/conversations/{conv_id}/messages")
     if st != 200 or not isinstance(b, dict):
         raise RuntimeError(f"messages HTTP {st}")
-    turns = dialogx.from_chatwoot(b.get("payload") or [])
+    rows = b.get("payload") or []
+    turns = dialogx.from_chatwoot(rows)
     seen = q("SELECT last_id FROM dialog_seen WHERE conv_id=?", (conv_id,))
     since = seen[0]["last_id"] if seen else 0
+    tries = info.get("audio_tries", 0)
+    if dialogx.unheard_audio(rows, since) and tries < AUDIO_TRIES:
+        # a voice note is read once agents has transcribed it (about 2-5 s): marking it seen now would lose it
+        schedule_dialog(conv_id, {**info, "audio_tries": tries + 1}, delay=AUDIO_RETRY, retry=True)
+        return []
+    spoken_only = {m["id"] for m in rows if m.get("message_type") == 0 and not (m.get("content") or "").strip()}
+    if any(t["id"] in spoken_only and is_stop(t["text"]) for t in dialogx.new_person_turns(turns, since)):
+        _spawn(opt_out, contact_id, conv_id, True)  # «стоп» said in a voice note: the text path never saw it
+        return []
     new = dialogx.new_person_turns(turns, since)
     if not new:
         return []
@@ -936,7 +947,7 @@ def review_reply(conv_id, message_id, text, contact):
         # the person's own figures and their request for a human are theirs: read what they wrote
         st, b = cw("GET", f"/conversations/{conv_id}/messages")
         rows = (b or {}).get("payload") or [] if isinstance(b, dict) else []
-        said = "\n".join(m.get("content") or "" for m in rows if m.get("message_type") == 0 and not m.get("private"))
+        said = "\n".join(dialogx.message_text(m) for m in rows if m.get("message_type") == 0 and not m.get("private"))
         issues = dialog_check.check(text, catalog_sums(), stage, person_text=said[-3000:])
     x("INSERT OR REPLACE INTO reply_checks (message_id, conv_id, at, codes) VALUES (?,?,?,?)",
       (message_id or 0, conv_id, time.time(), ",".join(c for c, _ in issues)))
@@ -950,7 +961,7 @@ def person_said(conv_id):
     """The person's public messages of a private chat, newest last (for their own figures)."""
     st, b = cw("GET", f"/conversations/{conv_id}/messages")
     rows = (b or {}).get("payload") or [] if isinstance(b, dict) else []
-    return "\n".join(m.get("content") or "" for m in rows if m.get("message_type") == 0 and not m.get("private"))
+    return "\n".join(dialogx.message_text(m) for m in rows if m.get("message_type") == 0 and not m.get("private"))
 
 
 def guardrail(req):

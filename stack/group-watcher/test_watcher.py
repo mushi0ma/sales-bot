@@ -327,6 +327,42 @@ class Dialog(unittest.TestCase):
             w.x("DELETE FROM optout WHERE contact_id=31")
 
 
+class VoiceNote(unittest.TestCase):
+    """A voice note in a private chat: level 1 waits for agents' transcription, then reads it like text."""
+
+    def test_wait_then_read(self):
+        audio = {"file_type": "audio", "meta": {}}
+        msgs = [{"id": 1, "message_type": 1, "content": "Вы председатель ОСИ?"},
+                {"id": 2, "message_type": 0, "content": "", "attachments": [audio]}]
+        calls = []
+
+        def cw(method, path, body=None):
+            calls.append((method, path))
+            return (200, {"payload": [dict(m) for m in msgs]}) if method == "GET" else (200, {})
+
+        model = lambda s, u, sch: json.dumps({"role": "CHAIRMAN", "role_quote": "председатель", "house": "",
+                                              "house_quote": "", "apartments": 120, "apartments_quote": "120 квартир"},
+                                             ensure_ascii=False)
+        old = (w.EVENTS, w.cw, w._spawn, w.handback)
+        w.EVENTS, w.cw = type("E", (), {"emit": lambda *a, **k: None})(), cw
+        w._spawn, w.handback = (lambda fn, *a: fn(*a)), (lambda conv_id: None)
+        info = {"contact_id": 41, "inbox_id": 4}
+        try:
+            self.assertEqual(w.process_dialog(91, info, call=model), [], "not transcribed yet")
+            [(conv, again)] = [d for d in w.due_dialogs(time.time() + w.AUDIO_RETRY + 1) if d[0] == 91]
+            self.assertEqual((conv, again["audio_tries"]), (91, 1))
+            audio["meta"] = {"transcribed_text": "Да, я председатель, у нас 120 квартир"}
+            self.assertEqual(w.process_dialog(conv, again, call=model), ["role", "apartments"])
+            msgs.append({"id": 3, "message_type": 0, "content": "", "attachments": [
+                {"file_type": "audio", "meta": {"transcribed_text": "Стоп"}}]})
+            self.assertEqual(w.process_dialog(conv, again, call=model), [])
+            self.assertTrue(w.opted_out(41), "«стоп» in a voice note")
+        finally:
+            w.EVENTS, w.cw, w._spawn, w.handback = old
+            w.x("DELETE FROM optout WHERE contact_id=41")
+            w.forget_profile(41)
+
+
 class Rescue(unittest.TestCase):
     """A private chat the seller handed to a manager, and nobody answers the person: it goes back to the seller."""
 
@@ -630,6 +666,8 @@ class GroupAnswers(unittest.TestCase):
         self.assertIn("Kaspi Gold", self.posts[-1]["content"])
         self.assertFalse(self.f.handle(self.row(4, "Куда переводить деньги за домофон?", conv=51)),
                          "learned answers stay in their own group")
+        self.assertFalse(self.f.handle(self.row(5, "Куда переводить деньги за домофон?", contact=102)),
+                         "the author of the answer is not quoted their own words")
 
     def test_backfill_earlier_askers(self):
         q1 = self.row(1, "На какой счёт скидываться на домофон?", store=True, ago=600)

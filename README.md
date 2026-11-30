@@ -54,11 +54,12 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/platform.yml`, `stack/platform/` | Twenty, Hatchet, Langfuse и их хранилища; `setup.py`: токены, поля и стадии карточек |
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
 | `stack/bootstrap.py` | настройка Chatwoot и agents: агенты, инструменты, база знаний, вебхуки |
-| `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 16 для продавца; живая личка и группа `live_dm.py`, `live_group.py` |
+| `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 16 для продавца; живая личка с голосовыми и фото, группа и звонки: `live_dm.py`, `live_group.py`, `live_call.py` |
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
-`stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py` (логика без сети); на ВМ
+`stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`
+(логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
 распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).

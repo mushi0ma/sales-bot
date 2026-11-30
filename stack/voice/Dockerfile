@@ -4,7 +4,7 @@ RUN pip install --no-cache-dir "pipecat-ai[google,websocket,tracing]==1.15.0" "u
       "opentelemetry-sdk==1.45.2" "opentelemetry-exporter-otlp-proto-http==1.45.2" \
  && useradd --system --uid 10001 agent && mkdir /data && chown agent /data
 WORKDIR /app
-COPY bot.py prompt.md prompt-outbound.md ./
+COPY bot.py ending.py prompt.md prompt-outbound.md ./
 COPY static ./static
 USER agent
 EXPOSE 8090

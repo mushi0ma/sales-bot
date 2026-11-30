@@ -164,7 +164,7 @@ services:
   litellm:
     image: ghcr.io/berriai/litellm:v1.83.14-stable.patch.3@sha256:f12d528d4a05add56cb09e54c5126088f2edc6bdf3a2f943bcd3a32b08769da2
     command: [--config, /app/config.yaml, --port, "4000", --num_workers, "1"]
-    networks: [default]
+    networks: [default, internal]  # internal: stt reaches it without a route to the internet
     # VM loopback only: laptops reach it through `deploy/ssh.sh -- -N -L 4000:127.0.0.1:4000` (same limits for all).
     ports:
       - "127.0.0.1:4000:4000"
@@ -417,7 +417,7 @@ services:
     depends_on: [cw-rails]
     restart: unless-stopped
 
-  # Local speech-to-text (faster-whisper, model baked in at build). Voice notes stay inside the VM.
+  # Speech-to-text for voice notes: Gemini through LiteLLM, faster-whisper (baked in at build) as the fallback.
   stt:
     build:
       context: ./stt
@@ -428,6 +428,10 @@ services:
     environment:
       STT_API_TOKEN: ${STT_API_TOKEN:?run render-env.sh}
       STT_THREADS: "4"
+      # Voice notes go to Gemini through LiteLLM first (~1 s, Russian and Kazakh); whisper here is the fallback.
+      # Empty STT_LLM_URL keeps every note on the VM (whisper only, 10-15 s a note, weak Kazakh).
+      STT_LLM_URL: ${STT_LLM_URL-http://litellm:4000/v1/chat/completions}
+      STT_LLM_KEY: ${LITELLM_MASTER_KEY:?}
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
