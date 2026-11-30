@@ -390,6 +390,35 @@ class Rescue(unittest.TestCase):
             w.cw, w.agents, w.AGENTS_KEY, w._spawn = old
 
 
+class ReplyCheck(unittest.TestCase):
+    """Level 4: the seller's public replies in private chats are checked; a broken rule leaves the operator a note."""
+
+    def test_reply_is_checked(self):
+        notes, spawned = [], []
+        old = (w.cw, w._spawn, w.note)
+        w.KB_DIR, w.SUMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kb", "pages"), None
+        w._spawn = lambda fn, *a: spawned.append((fn, a))
+        w.note = lambda conv, text: notes.append((conv, text))
+        w.cw = lambda m, path, body=None: (200, {"payload": [{"message_type": 0, "content": "Сколько стоит?"}]})
+        seller = {"type": "agent_bot", "name": w.SELLER_BOT}
+        reply = {"event": "message_created", "id": 501, "message_type": "outgoing", "private": False,
+                 "content": "Диспетчерская стоит 15 000 тенге, менеджер свяжется в ближайшее время.", "sender": seller,
+                 "conversation": {"id": 91, "group_type": "individual",
+                                  "meta": {"sender": {"id": 41, "custom_attributes": {w.TESTER_ATTR: True}}}}}
+        try:
+            self.assertEqual(w.intake(reply), "reply")
+            self.assertNotEqual(w.intake(dict(reply, private=True)), "reply", "a note is not a reply")
+            self.assertEqual(w.intake(dict(reply, sender={"type": "user", "name": "М"})), "ignored:not_incoming")
+            [(fn, args)] = spawned
+            issues = fn(*args)
+            self.assertEqual(sorted(c for c, _ in issues), ["handoff", "price", "timeframe"], "role never given")
+            self.assertIn("сумма не из каталога", notes[0][1])
+            self.assertEqual(w.q("SELECT codes FROM reply_checks WHERE message_id=501")[0]["codes"], "price,timeframe,handoff")
+            self.assertEqual(fn(91, 502, "Тариф Lite — 12 000 тенге.", args[3]), [], "a catalog price is fine")
+        finally:
+            w.cw, w._spawn, w.note = old
+
+
 class Prune(unittest.TestCase):
     def test_old_processed_messages_go(self):
         now = time.time()

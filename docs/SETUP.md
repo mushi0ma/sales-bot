@@ -28,7 +28,7 @@
 | `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) только для Chatwoot |
 | `stack/group-watcher/` | потребности в группах WhatsApp и Telegram → ответ в группе, предложение в личку (путь A), каталог услуг, датасет |
 | `stack/agent/` | промпты: бот поддержки (`system-prompt.md`, `knowledge.md`) и продавец (`seller-prompt.md`) |
-| `stack/dialog/` | ядро диалога в коде, общее для чата и голоса: `extract.py` (уровень 1) роль, дом, число квартир из реплик человека, проверенные его словами; `stages.py` (2) стадия продажи; `policy.py` (3) следующий шаг |
+| `stack/dialog/` | ядро диалога в коде, общее для чата и голоса: `extract.py` (уровень 1) роль, дом, число квартир из реплик человека, проверенные его словами; `stages.py` (2) стадия продажи; `policy.py` (3) следующий шаг; `check.py` (4) проверка ответа продавца |
 | `stack/voice/` | голосовой агент: звонки в WhatsApp и обзвон от имени председателя ОСИ (`dial.sh`, `obzvon.py`, `campaigns.json`) |
 | `stack/tickets/`, `stack/stt/`, `stack/tg-userbot/` | тестовая диспетчерская, распознавание голосовых, Telegram-userbot |
 | `stack/patches/` | наши патчи к vendor: эмбеддинги agents, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
@@ -297,6 +297,13 @@ group-watcher читает диалог и извлекает три факта:
 продавец видит его в том же ходе). Продавец сначала отвечает на вопрос, потом делает шаг (правило 11);
 отказ, «стоп» и авария важнее шага.
 
+**Проверка ответа** (уровень 4, `stack/dialog/check.py`): каждый публичный ответ продавца в личке group-watcher
+проверяет правилами, без модели: сумма денег не из каталога и страниц базы знаний, обещанный срок («в ближайшее
+время», «через час»), гарантия результата, «я бот», разметка, передача менеджеру до того, как человек назвал
+роль (если сам не просил человека). Ответ уже ушёл: нарушение даёт приватную заметку оператору «⚠️ Проверка
+ответа продавца: …», строку в `report` и провал шага в `tests/live_dm.py`. По прошлым ответам:
+`watcher.py reply-audit [страниц]`.
+
 - Кого читает: `GW_DIALOG_EXTRACT` = `testers` (по умолчанию: контакты с `salesbot_tester`, им и отвечает
   продавец), `all` или `off`. Человека после «стоп» не читает никогда.
 - Посмотреть: `docker compose exec group-watcher python3 -I /app/watcher.py profile <contact_id>`.
@@ -352,7 +359,7 @@ group-watcher читает диалог и извлекает три факта:
 
 ```sh
 python3 -I stack/group-watcher/test_watcher.py                       # ноутбук, логика без сети
-python3 -I stack/dialog/test_extract.py && python3 -I stack/dialog/test_stages.py && python3 -I stack/dialog/test_policy.py   # уровни 1–3 без модели
+for t in extract stages policy check; do python3 -I stack/dialog/test_$t.py; done   # уровни 1–4 без модели
 (cd stack/orchestrator && python3 -I test_cards.py)                  # что событие пишет в Twenty
 python3 -I stack/events/test_outbox.py && (cd stack/orchestrator && python3 -I test_funnel.py)   # очередь, воронка
 python3 -I stack/orchestrator/test_review.py                         # аналитик без сети

@@ -31,6 +31,7 @@ CLI: watcher.py serve | stats | eval SAMPLES.json (classifier precision/recall o
      | events-backfill (replay needs, offers, replies, handoffs, opt-outs into the cards in Twenty; idempotent)
      | profile CONTACT_ID (what the person said about themselves: role, house, apartments, with quotes)
      | dialog-eval SAMPLES.json (level 1 with the real model on labelled private-chat snippets)
+     | reply-audit [PAGES] (level 4 over the seller's past replies in Chatwoot: invented sums, promised times...)
 
 Private chats (DIALOG_EXTRACT): the person's role, house and apartment count, extracted by dialog/extract.py and
 checked against their own words, go to the contact attribute salesbot_profile (the seller sees it) and the card.
@@ -140,6 +141,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import extract as dialogx  # noqa: E402
 import stages as dialog_stages  # noqa: E402
 import policy as dialog_policy  # noqa: E402
+import check as dialog_check  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
 # lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
@@ -187,6 +189,8 @@ CREATE TABLE IF NOT EXISTS testers (contact_id INTEGER PRIMARY KEY, at REAL NOT 
 -- dialog/extract.py: what the person said about themselves ({field: {value, quote, message_id}}), deleted on «стоп»
 CREATE TABLE IF NOT EXISTS profiles (contact_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS dialog_seen (conv_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reply_checks (message_id INTEGER PRIMARY KEY, conv_id INTEGER NOT NULL, at REAL NOT NULL,
+                                         codes TEXT NOT NULL);  -- level 4: every seller reply checked, '' = clean
 """
 
 _db_lock = threading.Lock()
@@ -898,6 +902,44 @@ def process_dialog(conv_id, info, call=None):
     return changed
 
 
+# ---------------------------------------------------------------- level 4: the seller's reply checked in code
+
+SUMS = None  # sums of money the catalog and the knowledge pages print (dialog/check.py)
+KB_DIR = E("KB_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kb"))  # /app/kb: kb/pages
+
+
+def catalog_sums():
+    global SUMS
+    if SUMS is None:
+        texts = [open(CATALOG_PATH, encoding="utf-8").read()]
+        if os.path.isdir(KB_DIR):
+            texts += [open(os.path.join(KB_DIR, f), encoding="utf-8").read() for f in sorted(os.listdir(KB_DIR))
+                      if f.endswith(".md")]
+        SUMS = dialog_check.allowed_sums(*texts)
+    return SUMS
+
+
+def review_reply(conv_id, message_id, text, contact):
+    """One public reply of the seller in a private chat: the rules of dialog/check.py; what breaks them goes to the
+    operator as a private note and into reply_checks for the report."""
+    cid = contact.get("id")
+    profile = load_profile(cid) if cid else {}
+    stage = dialog_stages.stage(profile) if dialog_wanted(contact, False) else None
+    issues = dialog_check.check(text, catalog_sums(), stage)
+    if issues and any(c in ("price", "handoff") for c, _ in issues):
+        # the person's own figures and their request for a human are theirs: read what they wrote
+        st, b = cw("GET", f"/conversations/{conv_id}/messages")
+        rows = (b or {}).get("payload") or [] if isinstance(b, dict) else []
+        said = "\n".join(m.get("content") or "" for m in rows if m.get("message_type") == 0 and not m.get("private"))
+        issues = dialog_check.check(text, catalog_sums(), stage, person_text=said[-3000:])
+    x("INSERT OR REPLACE INTO reply_checks (message_id, conv_id, at, codes) VALUES (?,?,?,?)",
+      (message_id or 0, conv_id, time.time(), ",".join(c for c, _ in issues)))
+    if issues:
+        note(conv_id, dialog_check.note(issues))
+        log.warning("reply check conversation=%s message=%s: %s", conv_id, message_id, ",".join(c for c, _ in issues))
+    return issues
+
+
 _next_written = {}  # conv_id -> the salesbot_next value this process last wrote
 
 
@@ -1046,6 +1088,11 @@ def intake(p):
             "service_name": service_name(offer[0]["service"]) if offer else None, **channel_of(conv.get("inbox_id"))},
             name=contact.get("name"), phone=contact.get("phone_number"), once=f"handoff:{p.get('id')}")
         return "lead"
+    if (not p.get("private") and p.get("message_type") == "outgoing" and sender.get("type") == "agent_bot"
+            and sender.get("name") == SELLER_BOT and conv.get("group_type") != "group" and conv.get("id") and text):
+        contact = ((conv.get("meta") or {}).get("sender") or {})
+        _spawn(review_reply, conv["id"], p.get("id"), text, contact)
+        return "reply"
     if p.get("message_type") != "incoming" or not sender.get("id") or sender.get("type") not in (None, "contact"):
         return "ignored:not_incoming"
     group = conv.get("group_type") == "group"
@@ -1386,9 +1433,52 @@ def report(days=1.0):
             lines.append(f"Путь {path}: отправлено {len(po)}, медиана до предложения {round(statistics.median(pl))} с, "
                          f"ответили {share('replied')}, стоп {share('optout')}, лид {share('lead')}, "
                          f"менеджеру {share('handoff')}.")
+    rc = q("SELECT codes FROM reply_checks WHERE at >= ?", (since,))
+    if rc:
+        flagged = {}
+        for r in rc:
+            for c in filter(None, r["codes"].split(",")):
+                flagged[c] = flagged.get(c, 0) + 1
+        lines.append(f"Проверка ответов продавца: {len(rc)} ответов, с нарушениями {sum(bool(r['codes']) for r in rc)}"
+                     + (" (" + ", ".join(f"{dialog_check.LABELS.get(k, k)} {v}" for k, v in sorted(flagged.items()))
+                        + ")" if flagged else "") + ".")
     print("\n".join(lines))
     return {"messages": msgs, "needs": len(needs), "sent": len(sent), "by_status": by_status,
             "by_service": by_service, "delivery": delivery, "outcomes": outs}
+
+
+def reply_audit(pages=3):
+    """Level 4 over the seller's past replies in Chatwoot (private chats, newest conversations first): prints each
+    reply that breaks a rule. The stage is not known for the past, so the handoff rule is not judged here."""
+    total, flagged = 0, 0
+    for page in range(1, pages + 1):
+        st, b = cw("GET", f"/conversations?status=all&page={page}")
+        convs = (((b or {}).get("data") or {}).get("payload") or []) if isinstance(b, dict) else []
+        for c in convs:
+            if c.get("group_type") == "group":
+                continue
+            st, m = cw("GET", f"/conversations/{c['id']}/messages")
+            rows = (m or {}).get("payload") or [] if isinstance(m, dict) else []
+            said = ""
+            for r in rows:
+                if r.get("private"):
+                    continue
+                if r.get("message_type") == 0:
+                    said += "\n" + (r.get("content") or "")
+                    continue
+                s_ = r.get("sender") or {}
+                if r.get("message_type") != 1 or s_.get("type") != "agent_bot" or s_.get("name") != SELLER_BOT:
+                    continue
+                total += 1
+                issues = dialog_check.check(r.get("content") or "", catalog_sums(), None, person_text=said[-3000:])
+                if issues:
+                    flagged += 1
+                    when = datetime.fromtimestamp(r["created_at"], LOCAL).strftime("%d.%m %H:%M")
+                    print(f"conv {c['id']} msg {r['id']} {when}: {dialog_check.note(issues)}\n"
+                          f"   {(r.get('content') or '')[:200]!r}")
+        if not convs:
+            break
+    print(f"{flagged} of {total} seller replies break a rule")
 
 
 def forget(contact_id):
@@ -1410,6 +1500,8 @@ def main():
         evaluate(sys.argv[2])
     elif cmd == "report" and len(sys.argv) <= 3:
         report(float(sys.argv[2]) if len(sys.argv) == 3 else 1.0)
+    elif cmd == "reply-audit" and len(sys.argv) <= 3:
+        reply_audit(int(sys.argv[2]) if len(sys.argv) == 3 else 3)
     elif cmd == "forget" and len(sys.argv) == 3 and sys.argv[2].isdigit():
         forget(int(sys.argv[2]))
     elif cmd == "dialog-eval" and len(sys.argv) == 3:

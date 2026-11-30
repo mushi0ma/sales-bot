@@ -20,6 +20,7 @@ Step fields (each step is one message of the person, then the run waits for the 
   labels         labels the conversation must carry after the step
   profile_has    substrings of the contact attribute salesbot_profile after the step ("" = must be empty)
   max_seconds    the first reply must come within this (default 30): the person's wait
+Every step also fails on a «⚠️ Проверка ответа» note: group-watcher's level 4 check of the seller's reply.
 """
 import json, pathlib, sys, time, urllib.request, uuid
 
@@ -93,6 +94,10 @@ def check_step(step, conv, contact_id, got, first):
         if "status" in step and c.get("status") != step["status"]:
             errs.append(f"status {c.get('status')}, expected {step['status']}")
         errs += [f"no label {l}" for l in step.get("labels", []) if l not in (c.get("labels") or [])]
+    time.sleep(1)  # group-watcher checks every reply in code (dialog/check.py) and leaves a note when a rule breaks
+    errs += [f"reply check: {m.get('content')}" for m in messages(conv)
+             if m.get("private") and (m.get("content") or "").startswith("⚠️ Проверка ответа")
+             and m["id"] > (got[0]["id"] if got else 0)]
     if "profile_has" in step:
         time.sleep(1)
         st, p = b.cw_api("GET", f"/contacts/{contact_id}")
