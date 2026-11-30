@@ -1,0 +1,235 @@
+diff --git a/src/graph/graph.ts b/src/graph/graph.ts
+index aba07ca..5f4846c 100644
+--- a/src/graph/graph.ts
++++ b/src/graph/graph.ts
+@@ -59,6 +59,7 @@ import {
+   fenceReporterOf,
+   withFenceReporter,
+ } from "./tools/fence-report";
++import { deliveredHandoffLine } from "./handoff-line";
+ import { isReadTool } from "./tools/reads";
+ import { unansweredInputs } from "./unanswered-inputs";
+ 
+@@ -160,6 +161,11 @@ export interface BuildAgentGraphParams {
+   // contradict the frame, and models then either go silent or argue back in prose that goes nowhere
+   // and is paid for by the token. Absent means the ordinary turn, which does answer somebody.
+   noReplyChannel?: boolean;
++  // salesbot: a reply turn whose runtime delivers the handoff's own line (inbox `handoffState`). A
++  // step in which `handoff_to_human` handed over with a line to deliver ends the turn there: the
++  // runtime blanks the model's next text after such a transfer, so that call only cost seconds (and
++  // on some providers came back empty and was retried). The line itself closes the thread.
++  endsOnHandoffLine?: boolean;
+   // On such a turn, how many calls so far ran and wrote nothing (the observation's own count, job.ts),
+   // read around each tool step: a step that grew it was refused somewhere, and the turn goes on so
+   // the model can see why. Absent reads as nothing refused.
+@@ -717,6 +723,7 @@ export function buildAgentGraph({
+   onContradictedHandoff,
+   stillWanted,
+   noReplyChannel,
++  endsOnHandoffLine,
+   noEffectCount,
+   spokenNotice,
+   standingNotices,
+@@ -1231,6 +1238,7 @@ export function buildAgentGraph({
+   };
+   const clientNames: ReadonlySet<string> = clientToolNames ?? new Set();
+ 
++
+   // The refusal is a tool result, and the turn ends on it. Routing away from the tool node would
+   // leave `tool_calls` no `ToolMessage` answers, which `@langchain/openai` replays so the vendor
+   // rejects every later turn; answering "refused" into the model invites it to call again up to the
+@@ -1323,6 +1331,13 @@ export function buildAgentGraph({
+               // reads the turn's text off the LAST message, which must not be a tool result.
+               return { messages: [...ran.messages, new AIMessage("")] };
+             }
++            const line = endsOnHandoffLine
++              ? deliveredHandoffLine(last.tool_calls ?? [], ran.messages)
++              : null;
++            if (line) {
++              endedOnWrites = true;
++              return { messages: [...ran.messages, new AIMessage(line)] };
++            }
+             return ran;
+           }
+           // A handoff set aside is a call that did not run, so the turn goes on.
+diff --git a/src/graph/handoff-line.ts b/src/graph/handoff-line.ts
+new file mode 100644
+index 0000000..a5e53af
+--- /dev/null
++++ b/src/graph/handoff-line.ts
+@@ -0,0 +1,38 @@
++import type { BaseMessage, ToolMessage } from "@langchain/core/messages";
++import {
++  HANDOFF_DONE_PREFIX,
++  HANDOFF_LINE_DELIVERED,
++  HANDOFF_TOOL_NAME,
++} from "./tools/catalog";
++import { customerLine } from "./tools/customer-line";
++
++// salesbot: the line a tool step's successful `handoff_to_human` will deliver, or null. On a turn
++// whose runtime delivers that line (`endsOnHandoffLine`), the graph ends at the tool boundary with
++// it instead of asking the model again: the runtime blanks the model's text after such a transfer.
++// Every call of the step must have succeeded, since a failed one is what the next call would fix,
++// and the tool must have said the line goes out (not a declared silence, not a mute channel).
++export function deliveredHandoffLine(
++  calls: readonly {
++    name: string;
++    id?: string;
++    args?: Record<string, unknown>;
++  }[],
++  results: readonly BaseMessage[],
++): string | null {
++  const tools = results.filter((m) => m.getType() === "tool") as ToolMessage[];
++  if (tools.length !== calls.length || tools.some((m) => m.status === "error"))
++    return null;
++  const call = calls.find((c) => c.name === HANDOFF_TOOL_NAME);
++  const done = call ? tools.find((m) => m.tool_call_id === call.id) : undefined;
++  if (
++    !call ||
++    !done ||
++    done.name !== HANDOFF_TOOL_NAME ||
++    typeof done.content !== "string" ||
++    !done.content.startsWith(HANDOFF_DONE_PREFIX) ||
++    !done.content.endsWith(HANDOFF_LINE_DELIVERED)
++  )
++    return null;
++  const raw = call.args?.customerMessage;
++  return customerLine(typeof raw === "string" ? raw : null) || null;
++}
+diff --git a/src/graph/prepare.ts b/src/graph/prepare.ts
+index a7d15a2..cec5a85 100644
+--- a/src/graph/prepare.ts
++++ b/src/graph/prepare.ts
+@@ -2482,6 +2482,8 @@ export interface GraphBuildDeps {
+   // Forwarded to the graph: this caller's turn has no reply channel, so the tool budget's wrap-up
+   // must not tell the model to answer a customer. The observation tick passes it.
+   noReplyChannel?: boolean;
++  // See BuildAgentGraphParams.endsOnHandoffLine.
++  endsOnHandoffLine?: boolean;
+   // See BuildAgentGraphParams.noEffectCount.
+   noEffectCount?: () => number;
+   // The spoken-reply notice, asked every round. See BuildAgentGraphParams.spokenNotice.
+@@ -2640,6 +2642,7 @@ export async function buildModelAndGraph(
+     onUnansweredInputs: deps.onUnansweredInputs,
+     onContradictedHandoff: deps.onContradictedHandoff,
+     noReplyChannel: deps.noReplyChannel,
++    endsOnHandoffLine: deps.endsOnHandoffLine,
+     noEffectCount: deps.noEffectCount,
+     spokenNotice: deps.spokenNotice,
+     standingNotices: deps.standingNotices,
+diff --git a/src/graph/runtime.ts b/src/graph/runtime.ts
+index 7af06b2..11a4688 100644
+--- a/src/graph/runtime.ts
++++ b/src/graph/runtime.ts
+@@ -1241,6 +1241,8 @@ async function runTurnBody(
+     // world, and an unreadable mark is not a withdrawal. See docs/graph.md, "The tool boundary,
+     // when the turn was called off".
+     stillWanted: stillWantedFence,
++    // salesbot: this turn delivers the handoff's own line (handoffState), so a transfer ends it.
++    endsOnHandoffLine: true,
+     ...telemetry,
+     // NOTE: To the graph's model call and tool boundary, never to `graph.invoke` (see
+     // BuildAgentGraphParams.signal).
+diff --git a/src/graph/tools/catalog.ts b/src/graph/tools/catalog.ts
+index ee7a3f8..6d1f5a3 100644
+--- a/src/graph/tools/catalog.ts
++++ b/src/graph/tools/catalog.ts
+@@ -122,3 +122,9 @@ export const HANDOFF_DONE_PREFIX = "Handed off to a human";
+ // unbuilt (../tools/unique-names.ts). Without the name, any external tool returning text that opens
+ // with the prefix above would announce a hand-back that never happened.
+ export const HANDOFF_TOOL_NAME = "handoff_to_human";
++
++// What the tool tells the model when the line it wrote will reach the customer. salesbot: the graph
++// ends such a turn at the tool boundary (`endsOnHandoffLine`), since the runtime would blank the
++// model's next text anyway, so the wording is shared rather than matched as a literal.
++export const HANDOFF_LINE_DELIVERED =
++  " The message you wrote will be delivered to the customer; do not repeat it.";
+diff --git a/src/graph/tools/native.ts b/src/graph/tools/native.ts
+index 762ba1b..f33c0ee 100644
+--- a/src/graph/tools/native.ts
++++ b/src/graph/tools/native.ts
+@@ -121,6 +121,7 @@ import { modelVisibleLabels, SHOWN_LABELS_MAX } from "./label-view";
+ 
+ import {
+   HANDOFF_DONE_PREFIX,
++  HANDOFF_LINE_DELIVERED,
+   HANDOFF_TOOL_NAME,
+   OPEN_CASE_HANDED_MARK,
+   OPEN_CASE_TOOL_NAME,
+@@ -773,7 +774,7 @@ function handoffTool(ctx: ToolCtx) {
+       const silenceNote = !speaks
+         ? " This turn does not answer the customer, so nothing is sent to them."
+         : customerLine(customerMessage)
+-          ? " The message you wrote will be delivered to the customer; do not repeat it."
++          ? HANDOFF_LINE_DELIVERED
+           : " No message will be sent to the customer, as you indicated.";
+       return `${HANDOFF_DONE_PREFIX} (status set to open).${assigned}${silenceNote}`;
+     },
+diff --git a/tests/graph/handoff-line.test.ts b/tests/graph/handoff-line.test.ts
+new file mode 100644
+index 0000000..db8a797
+--- /dev/null
++++ b/tests/graph/handoff-line.test.ts
+@@ -0,0 +1,62 @@
++import { describe, expect, test } from "bun:test";
++import { ToolMessage } from "@langchain/core/messages";
++import { deliveredHandoffLine } from "@/graph/handoff-line";
++import {
++  HANDOFF_DONE_PREFIX,
++  HANDOFF_LINE_DELIVERED,
++} from "@/graph/tools/catalog";
++
++const handoff = (customerMessage: unknown) => ({
++  name: "handoff_to_human",
++  id: "h",
++  args: { reason: "lead", customerMessage },
++});
++const label = { name: "set_labels", id: "l", args: { add: ["lead"] } };
++const result = (
++  id: string,
++  name: string,
++  content: string,
++  status: "success" | "error" = "success",
++) => new ToolMessage({ content, tool_call_id: id, name, status });
++const done = (tail = HANDOFF_LINE_DELIVERED) =>
++  result("h", "handoff_to_human", `${HANDOFF_DONE_PREFIX} (status set to open).${tail}`);
++
++describe("deliveredHandoffLine", () => {
++  test("a transfer whose line goes out ends the turn with that line", () => {
++    expect(
++      deliveredHandoffLine(
++        [label, handoff("  Передаю диалог менеджеру.  ")],
++        [result("l", "set_labels", "ok"), done()],
++      ),
++    ).toBe("Передаю диалог менеджеру.");
++  });
++
++  test("a declared silence, a failed call or no transfer goes back to the model", () => {
++    const silent = " No message will be sent to the customer, as you indicated.";
++    expect(deliveredHandoffLine([handoff("")], [done(silent)])).toBeNull();
++    expect(
++      deliveredHandoffLine(
++        [label, handoff("Передаю.")],
++        [result("l", "set_labels", "boom", "error"), done()],
++      ),
++    ).toBeNull();
++    expect(
++      deliveredHandoffLine(
++        [handoff("Передаю.")],
++        [result("h", "handoff_to_human", "Did not hand off (the run was called off).")],
++      ),
++    ).toBeNull();
++    expect(
++      deliveredHandoffLine([label], [result("l", "set_labels", "ok")]),
++    ).toBeNull();
++  });
++
++  test("a result under another tool's name is not a transfer", () => {
++    expect(
++      deliveredHandoffLine(
++        [handoff("Передаю.")],
++        [result("h", "http_tool", `${HANDOFF_DONE_PREFIX}.${HANDOFF_LINE_DELIVERED}`)],
++      ),
++    ).toBeNull();
++  });
++});
