@@ -67,6 +67,7 @@ VOICE_URL = E("VOICE_URL", "http://voice:8090").rstrip("/")
 CAMPAIGNS_PATH = E("CAMPAIGNS_PATH", "/app/campaigns.json")
 UTC_OFFSET = int(E("UTC_OFFSET", "5"))  # Kazakhstan
 HOLD_MAX_HOURS = int(E("HOLD_MAX_HOURS", "14"))  # a need held for quiet hours expires after this
+MESSAGES_KEEP_DAYS = int(E("MESSAGES_KEEP_DAYS", "30"))  # stored group messages (prune)
 HANDBACK_MACRO = E("HANDBACK_MACRO", "🤖 Вернуть боту")
 OPTOUT_ATTR = "salesbot_optout"
 # The agents service does not take our offer into the seller's memory (it was posted before the bot owned the
@@ -104,12 +105,19 @@ SELLER_BOT = E("SELLER_BOT_NAME", "Продавец e-KNOT (тест)")
 # env) | all. The dialog is read DIALOG_DEBOUNCE_SECONDS after the person's last message (a quick burst is one call),
 # so that the facts land before the seller's own debounce (bootstrap.py SELLER_DEBOUNCE) builds its reply.
 DIALOG_EXTRACT = E("DIALOG_EXTRACT", "testers")
-DIALOG_DEBOUNCE = float(E("DIALOG_DEBOUNCE_SECONDS", "1.5"))
+DIALOG_DEBOUNCE = float(E("DIALOG_DEBOUNCE_SECONDS", "0.8"))
 PROFILE_ATTR = "salesbot_profile"
 # agents reads contact attributes from its own mirror, refreshed only by its bot's webhooks. A change of a conversation
 # attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
 # profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
 PROFILE_STAMP_ATTR = "salesbot_profile_at"
+# After the seller's handoff_to_human the conversation is `open` and the seller is silent until a person hands it
+# back. If the person writes again and nobody but the seller has answered them for this long, the conversation goes
+# back to the seller (agents API: return + reengage, so the waiting message is answered; seller-prompt.md rule 10).
+AGENTS_URL = E("AGENTS_URL", "http://agents:3000/api").rstrip("/")
+AGENTS_KEY = E("AGENTS_KEY", "")
+HANDOFF_WAIT = int(E("HANDOFF_WAIT_SECONDS", "300"))
+TESTER_HANDOFF_WAIT = int(E("TESTER_HANDOFF_WAIT_SECONDS", "20"))
 MAX_SKEW = 300
 
 log = logging.getLogger("group-watcher")
@@ -129,6 +137,7 @@ import faq as faqmod  # noqa: E402
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dialog"))  # repo layout; /app in the image
 import extract as dialogx  # noqa: E402
+import stages as dialog_stages  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
 # lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
@@ -449,6 +458,27 @@ def handback(conv_id):
         return
     st, _ = cw("POST", f"/macros/{m['id']}/execute", {"conversation_ids": [conv_id]})
     log.info("handback conversation=%s macro HTTP %s", conv_id, st)
+    if st < 300:
+        answer_if_waiting(conv_id)
+
+
+def answer_if_waiting(conv_id, pause=1.0):
+    """A person who wrote while the conversation was `open` (between our message and the hand-back, a second or two)
+    was not answered: the agent ignores messages it does not own and the macro only covers the next one."""
+    if not AGENTS_KEY:
+        return None
+    time.sleep(pause)
+    st, b = cw("GET", f"/conversations/{conv_id}/messages")
+    last_in, last_out = last_public((b or {}).get("payload") or [] if isinstance(b, dict) else [])
+    if not last_in or (last_out and last_out["id"] > last_in):
+        return None
+    aid, st = agents_conversation(conv_id)
+    if not aid:
+        return None
+    est, eb = agents("POST", f"/v1/conversations/{aid}/reengage")
+    log.info("handback conversation=%s: the person was waiting, reengage HTTP %s %s", conv_id, est,
+             json.dumps(eb.get("outcome") if isinstance(eb, dict) else eb, ensure_ascii=False)[:120])
+    return est
 
 
 def offer_context(need, catalog=CATALOG):
@@ -829,9 +859,9 @@ def process_dialog(conv_id, info, call=None):
     new = dialogx.new_person_turns(turns, since)
     if not new:
         return []
-    profile, changed = {}, []
+    known, profile, changed = load_profile(contact_id), {}, []
     if dialogx.worth_asking(turns, since):
-        profile, changed = dialogx.extract(turns, since, load_profile(contact_id), call or llm_json)
+        profile, changed = dialogx.extract(turns, since, known, call or llm_json)
     x("INSERT INTO dialog_seen (conv_id, last_id) VALUES (?,?) ON CONFLICT(conv_id) DO UPDATE SET last_id=excluded.last_id",
       (conv_id, new[-1]["id"]))
     if not changed or opted_out(contact_id):  # «стоп» may have come during the model call
@@ -851,8 +881,16 @@ def process_dialog(conv_id, info, call=None):
         "apartments": value("apartments"), "quotes": {f: profile[f]["quote"] for f in changed},
         "cw_conversation_id": conv_id, **channel_of(info.get("inbox_id"))},
         name=info.get("name"), phone=info.get("phone"), once=f"profile:{conv_id}:{new[-1]['id']}")
-    log.info("profile contact=%s conversation=%s changed=%s attribute HTTP %s", contact_id, conv_id,
-             ",".join(changed), st)
+    # Level 2 (dialog/stages.py): the stage of the sale follows from the facts; becoming qualified moves the card
+    offer = q("SELECT service FROM needs WHERE offer_conv_id=? ORDER BY id DESC LIMIT 1", (conv_id,))
+    service = offer[0]["service"] if offer else None
+    for typ in dialog_stages.events(known, profile):
+        emit(typ, contact_id, {"profile": line, "stage": dialog_stages.stage(profile), "role": value("role"),
+                               "service": service, "service_name": service_name(service) if service else None,
+                               "cw_conversation_id": conv_id, **channel_of(info.get("inbox_id"))},
+             name=info.get("name"), phone=info.get("phone"), once=f"{typ}:{contact_id}:{conv_id}")
+    log.info("profile contact=%s conversation=%s changed=%s stage=%s attribute HTTP %s", contact_id, conv_id,
+             ",".join(changed), dialog_stages.stage(profile), st)
     return changed
 
 
@@ -862,9 +900,92 @@ def forget_profile(contact_id):
     return st
 
 
+# ---------------------------------------------------------------- a handed-off private chat nobody answers
+
+_rescue_due = {}  # conv_id -> (due unix time, {contact_id, tester})
+
+
+def schedule_rescue(conv_id, info):
+    """The person wrote in a private chat the seller handed to a manager: look again after the wait. A newer
+    message does not push the check back (the person is already waiting since the first one)."""
+    with _dialog_lock:
+        if conv_id not in _rescue_due:
+            _rescue_due[conv_id] = (time.time() + (TESTER_HANDOFF_WAIT if info.get("tester") else HANDOFF_WAIT), info)
+
+
+def due_rescues(now=None):
+    now = time.time() if now is None else now
+    with _dialog_lock:
+        due = [(c, info) for c, (at, info) in _rescue_due.items() if at <= now]
+        for c, _ in due:
+            del _rescue_due[c]
+    return due
+
+
+def waiting_after_handoff(messages):
+    """The person is waiting: their newest public message comes after the seller's last public reply, and no person
+    (a manager, the offers user, an operator's phone) answered after the seller. Activity rows and notes do not count."""
+    last_in, last_out = last_public(messages)
+    if not last_out or last_in <= last_out["id"]:
+        return False
+    s = last_out.get("sender") or {}
+    return s.get("type") == "agent_bot" and s.get("name") == SELLER_BOT
+
+
+def last_public(messages):
+    """(id of the person's newest public message or 0, our newest public message or None): notes and activity rows
+    are not a conversation."""
+    last_in, last_out = 0, None
+    for m in sorted(messages, key=lambda m: m.get("id") or 0):
+        if m.get("private") or m.get("message_type") not in (0, 1):
+            continue
+        if m["message_type"] == 0:
+            last_in = m["id"]
+        else:
+            last_out = m
+    return last_in, last_out
+
+
+def agents(method, path):
+    return _http(method, AGENTS_URL + path, {} if method == "POST" else None,
+                 {"Authorization": f"Bearer {AGENTS_KEY}", "Accept": "application/json"}, timeout=90)
+
+
+def agents_conversation(cw_conv_id):
+    st, b = agents("GET", f"/v1/conversations?q={cw_conv_id}&limit=20")
+    rows = next((v for v in b.values() if isinstance(v, list)), []) if isinstance(b, dict) else []
+    return next((r["id"] for r in rows if r.get("chatwootConversationId") == cw_conv_id), None), st
+
+
+def rescue(conv_id, info):
+    """Give a handed-off private chat back to the seller when the person is still waiting for an answer."""
+    st, c = cw("GET", f"/conversations/{conv_id}")
+    if st != 200 or c.get("status") != "open":
+        return "not_open"
+    st, b = cw("GET", f"/conversations/{conv_id}/messages")
+    if st != 200 or not waiting_after_handoff((b or {}).get("payload") or []):
+        return "answered"
+    if not AGENTS_KEY:  # without the agents API the seller answers the person's next message
+        handback(conv_id)
+        return "handback"
+    aid, st = agents_conversation(conv_id)
+    if not aid:
+        log.warning("rescue conversation=%s: not found in agents (HTTP %s)", conv_id, st)
+        handback(conv_id)
+        return "handback"
+    rst, rb = agents("POST", f"/v1/conversations/{aid}/return")
+    est, eb = agents("POST", f"/v1/conversations/{aid}/reengage") if rst < 300 else (0, None)
+    outcome = eb.get("outcome") if isinstance(eb, dict) else eb
+    log.info("rescue conversation=%s return HTTP %s reengage HTTP %s %s", conv_id, rst,
+             est, json.dumps(outcome, ensure_ascii=False)[:120])
+    return "reengaged" if est and est < 300 else "failed"
+
+
 def dialog_loop():
     while True:
         time.sleep(1)
+        for conv_id, info in due_rescues():
+            _spawn(rescue, conv_id, info)
         for conv_id, info in due_dialogs():
             try:
                 process_dialog(conv_id, info)
@@ -907,6 +1028,9 @@ def intake(p):
         threading.Thread(target=opt_out, args=(sender["id"], conv.get("id"), not group), daemon=True).start()
         return "optout"
     if not group:
+        if conv.get("id") and conv.get("status") == "open" and SELLER_BOT:
+            schedule_rescue(conv["id"], {"contact_id": sender["id"],
+                                         "tester": bool((sender.get("custom_attributes") or {}).get(TESTER_ATTR))})
         if conv.get("id") and dialog_wanted(sender, (sender.get("custom_attributes") or {}).get(OPTOUT_ATTR)
                                             or opted_out(sender["id"])):
             schedule_dialog(conv["id"], {"contact_id": sender["id"], "inbox_id": conv.get("inbox_id"),
@@ -1032,10 +1156,23 @@ def release_held():
         send_offer(n["id"])
 
 
+def prune(now=None):
+    """Group messages are kept for the classifier's context, the FAQ and the report, not for ever: the processed
+    ones older than MESSAGES_KEEP_DAYS go (the conversation itself stays in Chatwoot)."""
+    cutoff = (now or time.time()) - MESSAGES_KEEP_DAYS * 86400
+    return db().execute("DELETE FROM messages WHERE state != 'new' AND created_at < ?", (cutoff,)).rowcount
+
+
 def loop():
+    last_prune = 0
     while True:
         time.sleep(BATCH_SECONDS)
         try:
+            if time.time() - last_prune > 3600:
+                last_prune = time.time()
+                n = prune()
+                if n:
+                    log.info("pruned %s group messages older than %s days", n, MESSAGES_KEEP_DAYS)
             for r in q("SELECT DISTINCT conv_id FROM messages WHERE state='new'"):
                 try:
                     process_group(r["conv_id"])

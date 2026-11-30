@@ -232,6 +232,18 @@ def as_list(b):
     return next((v for v in (b or {}).values() if isinstance(v, list)), [])
 
 
+def _walk(b):
+    """Every value of a JSON answer, nested ones included."""
+    if isinstance(b, dict):
+        for v in b.values():
+            yield from _walk(v)
+    elif isinstance(b, list):
+        for v in b:
+            yield from _walk(v)
+    else:
+        yield b
+
+
 def one(b):
     """Single-object endpoints answer {instance, <name>: {...}}: take the object that has an id."""
     if isinstance(b, dict) and "id" not in b:
@@ -770,12 +782,15 @@ def step_seller():
     settings = {
         **copied,
         "handoff": {"mode": "route", "instructions":
-                    "Передай менеджеру e-KNOT, если человек хочет подключить услугу или узнать цену, он председатель "
-                    "или представитель УК, просит человека, жалуется, или нужен факт, которого нет в базе знаний."},
-        "debounce": {"enabled": True, "windowSeconds": 4, "maxWindowSeconds": 30, "maxMessagesPerBurst": 10},
+                    "Передай менеджеру e-KNOT, если председатель, член совета или УК хочет подключить услугу или "
+                    "расчёт, человек просит живого человека или жалуется, или нужен факт, которого нет в базе знаний. "
+                    "Вопрос о цене сам по себе не повод: сначала узнай, кто собеседник."},
+        # 3 s: a quick burst of messages is one turn; group-watcher reads the facts (~2 s) before the window closes.
+        "debounce": {"enabled": True, "windowSeconds": 3, "maxWindowSeconds": 30, "maxMessagesPerBurst": 10},
         "modelFallback": model_fallback(v["id"]),
         # Short balloons with "typing..." proportional to the words, fast enough not to read as a delay.
-        "split": {"enabled": True, "maxChars": 280, "typingWpm": 200, "minDelayMs": 800, "maxDelayMs": 3500,
+        # The pause comes before every balloon, the first included, on top of the model's own seconds: keep it short.
+        "split": {"enabled": True, "maxChars": 280, "typingWpm": 400, "minDelayMs": 300, "maxDelayMs": 1500,
                   "maxChunks": 4},
         # group-watcher writes the offer of this conversation here (watcher.py OFFER_ATTR); shown in the prompt.
         # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 9).
@@ -1065,6 +1080,17 @@ def step_group_watcher():
         die("webhook has no secret in the API answer; cannot verify signatures")
     print(f"  webhook {hook.get('id')} -> {GW_URL} (message_created, signed)")
     set_stack_env({"GW_CW_TOKEN": u["token"], "GW_WEBHOOK_SECRET": hook["secret"], "GW_CW_ACCOUNT_ID": cw["CW_ACCOUNT_ID"]})
+    if not stack_env("GW_AGENTS_KEY"):
+        # group-watcher returns a handed-off private chat nobody answers to the seller (return + reengage).
+        a = Agents().login()
+        st, b = a.req("POST", "/v1/api-keys", {"displayName": "group-watcher",
+                                               "password": read_env("agents-admin.env")["AGENTS_ADMIN_PASSWORD"]})
+        # The answer carries the key once, beside its short display prefix: take the full one.
+        key = max((v for v in _walk(b) if isinstance(v, str) and v.startswith("fazerai_")), key=len, default="")
+        if st >= 300 or len(key) < 30:
+            die(f"agents API key: HTTP {st} (no key in the answer)")
+        set_stack_env({"GW_AGENTS_KEY": key})
+    print("  agents API key for group-watcher: set")
     print("  next: docker compose up -d cw-rails cw-sidekiq group-watcher; label a test group "
           f"'{GW_LABEL}' in Chatwoot")
 

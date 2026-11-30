@@ -292,9 +292,11 @@ class Dialog(unittest.TestCase):
             self.assertEqual((method, path, list(body["custom_attributes"]), body["merge"]),
                              ("POST", "/conversations/90/custom_attributes", [w.PROFILE_STAMP_ATTR], True),
                              "the stamp makes Chatwoot send the fresh contact to the seller (conversation_updated)")
-            [(typ, cid, data, once)] = got
+            [(typ, cid, data, once), qualified] = got
             self.assertEqual((typ, cid, data["role"], data["apartments"], once), ("profile.updated", 31, "CHAIRMAN", 120,
                                                                                  "profile:90:2"))
+            self.assertEqual((qualified[0], qualified[2]["stage"], qualified[3]),
+                             ("lead.qualified", "QUALIFIED", "lead.qualified:31:90"), "a chairman with a house: level 2")
             self.assertEqual(w.process_dialog(conv, info, call=model), [], "nothing new since the last read")
             msgs.append({"id": 3, "message_type": 0, "content": "Спасибо"})
             self.assertEqual(w.process_dialog(conv, info, call=model), [])
@@ -303,6 +305,7 @@ class Dialog(unittest.TestCase):
             model2 = lambda s, u, sch: json.dumps({"role": "", "role_quote": "", "house": "", "house_quote": "",
                                                    "apartments": 228, "apartments_quote": "квартир 228"})
             self.assertEqual(w.process_dialog(conv, info, call=model2), ["apartments"])
+            self.assertEqual([g[0] for g in got[2:]], ["profile.updated"], "a correction does not qualify again")
             self.assertEqual(w.load_profile(31)["apartments"]["value"], 228)
             self.assertEqual(w.load_profile(31)["role"]["value"], "CHAIRMAN", "other fields kept")
             # not a tester, opted out, or switched off: nothing scheduled
@@ -320,6 +323,116 @@ class Dialog(unittest.TestCase):
         finally:
             w.EVENTS, w.cw, w._spawn, w.DIALOG_EXTRACT = old
             w.x("DELETE FROM optout WHERE contact_id=31")
+
+
+class Rescue(unittest.TestCase):
+    """A private chat the seller handed to a manager, and nobody answers the person: it goes back to the seller."""
+
+    def msgs(self, *rows):
+        out = []
+        for i, (kind, who) in enumerate(rows, 1):
+            sender = {"seller": {"type": "agent_bot", "name": w.SELLER_BOT}, "manager": {"type": "user", "name": "М"},
+                      "person": {"type": "contact"}}[who]
+            out.append({"id": i, "message_type": {"in": 0, "out": 1, "note": 1, "activity": 2}[kind],
+                        "private": kind == "note", "sender": sender})
+        return out
+
+    def test_waiting_after_handoff(self):
+        f = w.waiting_after_handoff
+        self.assertTrue(f(self.msgs(("in", "person"), ("out", "seller"), ("note", "seller"), ("activity", "seller"),
+                                    ("in", "person"))), "notes and activity rows are not answers")
+        self.assertFalse(f(self.msgs(("in", "person"), ("out", "seller"))), "nothing new from the person")
+        self.assertFalse(f(self.msgs(("out", "seller"), ("out", "manager"), ("in", "person"))), "a manager talks")
+        self.assertFalse(f(self.msgs(("out", "manager"), ("in", "person"))))
+        self.assertFalse(f(self.msgs(("in", "person"))), "the seller never answered: not a handoff")
+
+    def test_schedule_and_rescue(self):
+        calls, msgs = [], self.msgs(("in", "person"), ("out", "seller"), ("in", "person"))
+        state = {"status": "open"}
+
+        def cw(method, path, body=None):
+            calls.append((method, path))
+            if path == "/conversations/77":
+                return 200, dict(state)
+            return 200, {"payload": msgs}
+
+        def agents(method, path):
+            calls.append(("agents", method, path))
+            if method == "GET":
+                return 200, {"conversations": [{"id": "5", "chatwootConversationId": 7},
+                                               {"id": "9", "chatwootConversationId": 77}]}
+            return 200, {"outcome": "posted"}
+
+        old = (w.cw, w.agents, w.AGENTS_KEY, w._spawn)
+        w.cw, w.agents, w.AGENTS_KEY, w._spawn = cw, agents, "k", (lambda fn, *a: None)
+        person = {"id": 31, "type": "contact", "custom_attributes": {w.TESTER_ATTR: True}}
+        dm = {"event": "message_created", "id": 3, "content": "Сколько стоит?", "message_type": "incoming",
+              "private": False, "sender": person,
+              "conversation": {"id": 77, "inbox_id": 2, "group_type": "individual", "status": "open"}}
+        try:
+            w.intake(dm)
+            w.intake(dict(dm, id=4))
+            self.assertEqual(w.due_rescues(), [], "waits for a manager first")
+            [(conv, info)] = w.due_rescues(time.time() + w.TESTER_HANDOFF_WAIT + 1)
+            self.assertEqual((conv, info["tester"]), (77, True), "one check for two messages")
+            self.assertEqual(w.rescue(conv, info), "reengaged")
+            self.assertEqual([c for c in calls if c[0] == "agents"],
+                             [("agents", "GET", "/v1/conversations?q=77&limit=20"),
+                              ("agents", "POST", "/v1/conversations/9/return"),
+                              ("agents", "POST", "/v1/conversations/9/reengage")])
+            state["status"] = "pending"
+            self.assertEqual(w.rescue(conv, info), "not_open", "the operator handed it back meanwhile")
+            w.intake(dict(dm, conversation={**dm["conversation"], "status": "pending"}))
+            self.assertEqual(w.due_rescues(time.time() + w.HANDOFF_WAIT + 1), [], "the seller holds it: nothing to do")
+        finally:
+            w.cw, w.agents, w.AGENTS_KEY, w._spawn = old
+
+
+class Prune(unittest.TestCase):
+    def test_old_processed_messages_go(self):
+        now = time.time()
+        rows = [(9001, "done", now - 40 * 86400), (9002, "new", now - 40 * 86400), (9003, "done", now - 86400)]
+        for mid, state, at in rows:
+            w.x("INSERT INTO messages (id, conv_id, inbox_id, group_name, contact_id, author, text, created_at, state) "
+                "VALUES (?,1,1,'g',1,'a','t',?,?)", (mid, at, state))
+        w.prune(now)
+        left = {r["id"] for r in w.q("SELECT id FROM messages WHERE id IN (9001, 9002, 9003)")}
+        self.assertEqual(left, {9002, 9003}, "an unprocessed batch is never lost")
+
+
+class HandbackRace(unittest.TestCase):
+    """The person answers the offer before the hand-back: the agent ignored it (conversation open), so after the
+    macro group-watcher asks the agent to answer what is waiting."""
+
+    def run_with(self, msgs):
+        calls = []
+
+        def cw(method, path, body=None):
+            calls.append((method, path))
+            if path.endswith("/messages"):
+                return 200, {"payload": msgs}
+            return 200, {}
+
+        def agents(method, path):
+            calls.append(("agents", method, path))
+            return (200, {"conversations": [{"id": "4", "chatwootConversationId": 12}]}) if method == "GET" \
+                else (200, {"outcome": "posted"})
+
+        old = (w.cw, w.agents, w.AGENTS_KEY)
+        w.cw, w.agents, w.AGENTS_KEY = cw, agents, "k"
+        try:
+            return w.answer_if_waiting(12, pause=0), calls
+        finally:
+            w.cw, w.agents, w.AGENTS_KEY = old
+
+    def test_reengage_only_when_waiting(self):
+        offer = {"id": 1, "message_type": 1, "sender": {"type": "user"}}
+        note = {"id": 3, "message_type": 1, "private": True}
+        st, calls = self.run_with([offer, {"id": 2, "message_type": 0}, note])
+        self.assertEqual((st, calls[-1]), (200, ("agents", "POST", "/v1/conversations/4/reengage")))
+        st, calls = self.run_with([offer, note])
+        self.assertIsNone(st, "nobody wrote yet: the macro covers the next message")
+        self.assertFalse([c for c in calls if c[0] == "agents"])
 
 
 class GroupAnswers(unittest.TestCase):

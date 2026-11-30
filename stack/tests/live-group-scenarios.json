@@ -1,0 +1,20 @@
+[
+  {"name": "need-offer-reply", "steps": [
+    {"as": "A", "say": "Соседи, половина дома не платит взносы, денег на ремонт крыши нет", "offer": true,
+     "offer_has": ["e-KNOT", "должник"]},
+    {"as": "A", "dm": true, "say": "А как это работает?", "reply_not": ["вы председатель или жилец"],
+     "reply_has": [["звон", "звани", "должник"]]}
+  ]},
+  {"name": "faq-in-group", "steps": [
+    {"as": "B", "say": "Кто-нибудь знает, сколько стоит онлайн-голосование в e-KNOT?", "group_reply_has": ["12 000"],
+     "offer": false}
+  ]},
+  {"name": "small-talk", "steps": [
+    {"as": "C", "say": "Доброе утро, соседи! Кто сегодня во дворе машину переставил?", "offer": false,
+     "group_reply_has": [], "wait": 50}
+  ]},
+  {"name": "stop-in-group", "steps": [
+    {"as": "D", "say": "стоп", "optout": true, "wait": 5},
+    {"as": "D", "say": "Лифт опять сломан третий день, УК ничего не делает", "offer": false, "wait": 50}
+  ]}
+]

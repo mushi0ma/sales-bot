@@ -54,7 +54,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/platform.yml`, `stack/platform/` | Twenty, Hatchet, Langfuse и их хранилища; `setup.py`: токены, поля и стадии карточек |
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
 | `stack/bootstrap.py` | настройка Chatwoot и agents: агенты, инструменты, база знаний, вебхуки |
-| `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 15 для продавца |
+| `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 16 для продавца; живая личка и группа `live_dm.py`, `live_group.py` |
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,

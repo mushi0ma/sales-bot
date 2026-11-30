@@ -93,5 +93,25 @@ class Rules(unittest.TestCase):
         self.assertIsNone(u.tg_msg_of(-100, 999))
 
 
+class Housekeeping(unittest.TestCase):
+    def test_sent_ids_are_bounded(self):
+        ids = u.SentIds()
+        for i in range(u.SentIds.CAP + 10):
+            ids.add(i)
+        self.assertEqual(len(ids.ids), u.SentIds.CAP, "oldest dropped")
+        self.assertNotIn(0, ids)
+        self.assertTrue(ids.take(u.SentIds.CAP + 9))
+        self.assertFalse(ids.take(u.SentIds.CAP + 9), "taken once: the echo comes back once")
+
+    def test_old_deliveries_pruned(self):
+        u.init_db()
+        with u.db() as c:
+            c.execute("INSERT INTO deliveries VALUES ('old', '2020-01-01T00:00:00Z')")
+            c.execute("INSERT INTO deliveries VALUES ('new', ?)", (u.now_iso(),))
+        u.prune()
+        with u.db() as c:
+            self.assertEqual([r[0] for r in c.execute("SELECT delivery_id FROM deliveries")], ["new"])
+
+
 if __name__ == "__main__":
     unittest.main()

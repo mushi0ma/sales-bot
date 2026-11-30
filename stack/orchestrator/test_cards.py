@@ -57,6 +57,14 @@ class Cards(unittest.TestCase):
         [d] = self.updates(fake)
         self.assertNotIn("residentRole", d)
 
+    def test_qualified_moves_the_card(self):
+        fake = FakeTwenty(person={"id": "p1", "companyId": None, "optOut": False, "residentRole": "CHAIRMAN",
+                                  "phones": {}})
+        cards.gql = fake
+        out = cards.apply(ev("lead.qualified", service="online_voting", service_name="Онлайн-голосование",
+                             profile="Роль: председатель ОСИ; квартир: 120", stage="QUALIFIED"))
+        self.assertEqual(out["stage"], [None, "QUALIFIED"])
+
     def test_optout_erases_what_they_said(self):
         fake = FakeTwenty(person={"id": "p1", "companyId": None, "optOut": False, "residentRole": "CHAIRMAN",
                                   "phones": {}},

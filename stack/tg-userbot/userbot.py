@@ -99,6 +99,39 @@ def init_db():
         """)
 
 
+class SentIds:
+    """Ids of messages this process sent, kept until their own event comes back (then dropped) and at most CAP of
+    them: a set that only grew was a slow leak of the long-running process."""
+    CAP = 5000
+
+    def __init__(self):
+        self.ids = {}
+
+    def add(self, msg_id):
+        self.ids[msg_id] = None
+        while len(self.ids) > self.CAP:
+            del self.ids[next(iter(self.ids))]
+
+    def take(self, msg_id):
+        """True (and forgotten) when this process sent the message."""
+        if msg_id not in self.ids:
+            return False
+        del self.ids[msg_id]
+        return True
+
+    def __contains__(self, msg_id):
+        return msg_id in self.ids
+
+
+DELIVERIES_KEEP_DAYS = 7  # Chatwoot retries a webhook for minutes, not days
+
+
+def prune():
+    with db() as c:
+        c.execute("DELETE FROM deliveries WHERE seen_at < ?",
+                  (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - DELIVERIES_KEEP_DAYS * 86400)),))
+
+
 def allowed(chat_id):
     with db() as c:
         return c.execute("SELECT 1 FROM allowed_chats WHERE chat_id=?", (chat_id,)).fetchone() is not None
@@ -358,7 +391,7 @@ async def run():
     http = ClientSession(timeout=ClientTimeout(total=60))
     cw = Chatwoot(http)
     pacer = Pacer()
-    bridge_sent = set()  # Telegram ids of messages this process sent: not the owner typing on the phone
+    bridge_sent = SentIds()  # Telegram ids of messages this process sent: not the owner typing on the phone
     outbox = {}  # chat id (a user, or a group: negative) -> queue of Chatwoot messages to send, in order
     group_lock = asyncio.Lock()  # one group message at a time into Chatwoot (a new group opens one conversation)
 
@@ -507,12 +540,13 @@ async def run():
                     log.error("backfill chat=%s failed: %s", g["chat_id"], type(e).__name__)
                 if posted:
                     log.warning("backfill chat=%s: %d messages had not reached Chatwoot, posted", g["chat_id"], posted)
+            prune()
             await asyncio.sleep(BACKFILL_EVERY)
 
     async def mirror(ev, text):
         # Telethon may deliver our own sends as events before send_message returns their ids: give it a moment.
         await asyncio.sleep(2)
-        if ev.id in bridge_sent:
+        if bridge_sent.take(ev.id):
             return
         if not OPERATOR_TOKEN:
             log.info("phone out: user=%s len=%d (not mirrored: no operator token)", ev.chat_id, len(text))
