@@ -795,7 +795,8 @@ def step_seller():
         # group-watcher writes the offer of this conversation here (watcher.py OFFER_ATTR); shown in the prompt.
         # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 9).
         # salesbot_profile: role, house, apartments the person already gave (group-watcher, dialog/extract.py).
-        "attributeContext": {"conversation": ["salesbot_offer"], "contact": ["salesbot_optout", "salesbot_profile"],
+        # salesbot_next: the next step of the sale chosen in code from those facts (dialog/policy.py, prompt rule 11).
+        "attributeContext": {"conversation": ["salesbot_offer", "salesbot_next"], "contact": ["salesbot_optout", "salesbot_profile"],
                              "task": []},
         "guardrails": {"enabled": True, "input": {"enabled": False}, "output": {"enabled": False}, "onFailure": "pass",
                        "factualGrounding": {"enabled": True, "action": "revise", "contextMessages": 6,

@@ -289,9 +289,11 @@ class Dialog(unittest.TestCase):
             self.assertEqual(calls[-2], ("PATCH", "/contacts/31", {"custom_attributes": {
                 w.PROFILE_ATTR: "Роль: председатель ОСИ; дом: Абая 10; квартир: 120"}}))
             method, path, body = calls[-1]
-            self.assertEqual((method, path, list(body["custom_attributes"]), body["merge"]),
-                             ("POST", "/conversations/90/custom_attributes", [w.PROFILE_STAMP_ATTR], True),
+            self.assertEqual((method, path, sorted(body["custom_attributes"]), body["merge"]),
+                             ("POST", "/conversations/90/custom_attributes", sorted([w.PROFILE_STAMP_ATTR, w.NEXT_ATTR]), True),
                              "the stamp makes Chatwoot send the fresh contact to the seller (conversation_updated)")
+            self.assertTrue(body["custom_attributes"][w.NEXT_ATTR].startswith("HANDOFF:"),
+                            "level 3: a chairman with a house goes to the manager")
             [(typ, cid, data, once), qualified] = got
             self.assertEqual((typ, cid, data["role"], data["apartments"], once), ("profile.updated", 31, "CHAIRMAN", 120,
                                                                                  "profile:90:2"))

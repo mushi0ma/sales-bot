@@ -111,6 +111,7 @@ PROFILE_ATTR = "salesbot_profile"
 # attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
 # profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
 PROFILE_STAMP_ATTR = "salesbot_profile_at"
+NEXT_ATTR = "salesbot_next"  # level 3: the next step of the sale for the seller (dialog/policy.py)
 # After the seller's handoff_to_human the conversation is `open` and the seller is silent until a person hands it
 # back. If the person writes again and nobody but the seller has answered them for this long, the conversation goes
 # back to the seller (agents API: return + reengage, so the waiting message is answered; seller-prompt.md rule 10).
@@ -138,6 +139,7 @@ import faq as faqmod  # noqa: E402
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dialog"))  # repo layout; /app in the image
 import extract as dialogx  # noqa: E402
 import stages as dialog_stages  # noqa: E402
+import policy as dialog_policy  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
 # lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
@@ -517,9 +519,12 @@ def send_offer(need_id):
                                          **channel_of(n["inbox_id"])},
          name=n["author"], house=n["group_name"], once=f"offer:{need_id}")
     st, _ = cw("POST", f"/conversations/{c['id']}/custom_attributes",
-               {"custom_attributes": {OFFER_ATTR: offer_context(dict(n))}})
+               {"custom_attributes": {OFFER_ATTR: offer_context(dict(n)),
+                                      NEXT_ATTR: dialog_policy.attribute(load_profile(n["contact_id"]))}})
     if st >= 300:
         log.warning("need=%s: offer attribute HTTP %s", need_id, st)
+    else:
+        _next_written[c["id"]] = dialog_policy.attribute(load_profile(n["contact_id"]))
     threading.Thread(target=handback, args=(c["id"],), daemon=True).start()
     return True
 
@@ -864,17 +869,16 @@ def process_dialog(conv_id, info, call=None):
         profile, changed = dialogx.extract(turns, since, known, call or llm_json)
     x("INSERT INTO dialog_seen (conv_id, last_id) VALUES (?,?) ON CONFLICT(conv_id) DO UPDATE SET last_id=excluded.last_id",
       (conv_id, new[-1]["id"]))
-    if not changed or opted_out(contact_id):  # «стоп» may have come during the model call
+    if opted_out(contact_id):  # «стоп» may have come during the model call
+        return []
+    if not changed:
+        write_next(conv_id, known)  # the first message of a chat the person opened: the step is still news
         return []
     x("INSERT OR REPLACE INTO profiles (contact_id, data, updated_at) VALUES (?,?,?)",
       (contact_id, json.dumps(profile, ensure_ascii=False), time.time()))
     line = dialogx.summary(profile)
     st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {PROFILE_ATTR: line}})
-    if st < 300:
-        sst, _ = cw("POST", f"/conversations/{conv_id}/custom_attributes",
-                    {"custom_attributes": {PROFILE_STAMP_ATTR: int(time.time())}, "merge": True})
-        if sst >= 300:
-            log.warning("profile stamp conversation=%s HTTP %s", conv_id, sst)
+    write_next(conv_id, profile, stamp=st < 300)
     value = lambda f: (profile.get(f) or {}).get("value")
     emit("profile.updated", contact_id, {
         "profile": line, "changed": changed, "role": value("role"), "stated_house": value("house"),
@@ -892,6 +896,27 @@ def process_dialog(conv_id, info, call=None):
     log.info("profile contact=%s conversation=%s changed=%s stage=%s attribute HTTP %s", contact_id, conv_id,
              ",".join(changed), dialog_stages.stage(profile), st)
     return changed
+
+
+_next_written = {}  # conv_id -> the salesbot_next value this process last wrote
+
+
+def write_next(conv_id, profile, stamp=False):
+    """Level 3: the next step of the sale (dialog/policy.py) into the conversation attribute the seller reads, with
+    the profile stamp when the contact attribute changed. A change of a conversation attribute sends
+    conversation_updated to the seller, so it sees both before its window closes. Written only when it changes."""
+    nxt = dialog_policy.attribute(profile)
+    attrs = {PROFILE_STAMP_ATTR: int(time.time())} if stamp else {}
+    if _next_written.get(conv_id) != nxt:
+        attrs[NEXT_ATTR] = nxt
+    if not attrs:
+        return None
+    st, _ = cw("POST", f"/conversations/{conv_id}/custom_attributes", {"custom_attributes": attrs, "merge": True})
+    if st < 300:
+        _next_written[conv_id] = nxt
+    else:
+        log.warning("next step / stamp conversation=%s HTTP %s", conv_id, st)
+    return st
 
 
 def forget_profile(contact_id):

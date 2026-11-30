@@ -28,7 +28,7 @@
 | `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) только для Chatwoot |
 | `stack/group-watcher/` | потребности в группах WhatsApp и Telegram → ответ в группе, предложение в личку (путь A), каталог услуг, датасет |
 | `stack/agent/` | промпты: бот поддержки (`system-prompt.md`, `knowledge.md`) и продавец (`seller-prompt.md`) |
-| `stack/dialog/` | ядро диалога в коде, общее для чата и голоса; уровень 1 `extract.py`: роль, дом, число квартир из реплик человека, проверенные его словами |
+| `stack/dialog/` | ядро диалога в коде, общее для чата и голоса: `extract.py` (уровень 1) роль, дом, число квартир из реплик человека, проверенные его словами; `stages.py` (2) стадия продажи; `policy.py` (3) следующий шаг |
 | `stack/voice/` | голосовой агент: звонки в WhatsApp и обзвон от имени председателя ОСИ (`dial.sh`, `obzvon.py`, `campaigns.json`) |
 | `stack/tickets/`, `stack/stt/`, `stack/tg-userbot/` | тестовая диспетчерская, распознавание голосовых, Telegram-userbot |
 | `stack/patches/` | наши патчи к vendor: эмбеддинги agents, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
@@ -289,6 +289,14 @@ group-watcher читает диалог и извлекает три факта:
 момент квалификации group-watcher шлёт `lead.qualified`, карточка переходит в `QUALIFIED` (один раз на диалог;
 поправка, например «я уже не председатель», карточку назад не двигает: воронка идёт только вперёд).
 
+**Следующий шаг** (уровень 3, `stack/dialog/policy.py`) выбирает код по стадии, а не модель: роль не названа —
+узнать роль (менеджеру не передавать); жилец — путь жильца (показать председателю, собрание, Аудитор ЖКХ;
+менеджеру только по его просьбе); решает, размер дома не известен — спросить число квартир, после ответа
+передать; квалифицирован — тариф из базы и передача менеджеру. group-watcher пишет шаг в атрибут диалога
+`salesbot_next` с предложением и при каждом изменении фактов (тем же запросом, что метку времени, поэтому
+продавец видит его в том же ходе). Продавец сначала отвечает на вопрос, потом делает шаг (правило 11);
+отказ, «стоп» и авария важнее шага.
+
 - Кого читает: `GW_DIALOG_EXTRACT` = `testers` (по умолчанию: контакты с `salesbot_tester`, им и отвечает
   продавец), `all` или `off`. Человека после «стоп» не читает никогда.
 - Посмотреть: `docker compose exec group-watcher python3 -I /app/watcher.py profile <contact_id>`.
@@ -344,14 +352,14 @@ group-watcher читает диалог и извлекает три факта:
 
 ```sh
 python3 -I stack/group-watcher/test_watcher.py                       # ноутбук, логика без сети
-python3 -I stack/dialog/test_extract.py && python3 -I stack/dialog/test_stages.py   # уровни 1–2 без модели
+python3 -I stack/dialog/test_extract.py && python3 -I stack/dialog/test_stages.py && python3 -I stack/dialog/test_policy.py   # уровни 1–3 без модели
 (cd stack/orchestrator && python3 -I test_cards.py)                  # что событие пишет в Twenty
 python3 -I stack/events/test_outbox.py && (cd stack/orchestrator && python3 -I test_funnel.py)   # очередь, воронка
 python3 -I stack/orchestrator/test_review.py                         # аналитик без сети
 python3 -I stack/tg-userbot/test_userbot.py                          # правила доступа userbot
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # бот поддержки, 14 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py --seller'   # продавец, 16 сценариев
-deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 7 сценариев
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 8 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_group.py'          # живая группа, 4 сценария
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py eval /app/samples.json'
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py dialog-eval /app/dialog-samples.json'

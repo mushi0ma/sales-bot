@@ -225,6 +225,7 @@ services:
       - ./group-watcher/faq.py:/app/faq.py:ro
       - ./dialog/extract.py:/app/extract.py:ro  # level 1 of the dialog core: role, house, apartments in private chats
       - ./dialog/stages.py:/app/stages.py:ro    # level 2: the stage of the sale from those facts
+      - ./dialog/policy.py:/app/policy.py:ro    # level 3: the next step of the sale (salesbot_next)
       - ./dialog/samples.json:/app/dialog-samples.json:ro
       - ./kb/pages:/app/kb:ro
       - gw_data:/data
