@@ -138,8 +138,9 @@ services:
       DATABASE_URL: postgres://fazerai_app:${AGENTS_APP_DB_PASSWORD:?}@agents-postgres:5432/fazerai_agents_db
       LANGGRAPH_DATABASE_URL: postgres://fazerai_app:${AGENTS_APP_DB_PASSWORD:?}@agents-postgres:5432/fazerai_agents_db
       # Internal services reachable over http with the SSRF guard ON (host:port only): Chatwoot, the mock
-      # dispatcher used by the ticket HTTP tools (tool allowedHosts must name it), the LiteLLM gateway to Gemini.
-      SSRF_INTERNAL_TARGETS: cw-rails:3000,tickets:8080,litellm:4000
+      # dispatcher used by the ticket HTTP tools (tool allowedHosts must name it), the LiteLLM gateway to Gemini,
+      # group-watcher's reply check (the seller's external guardrail; patches/agents-external-check-internal-targets).
+      SSRF_INTERNAL_TARGETS: cw-rails:3000,tickets:8080,litellm:4000,group-watcher:8080
       # stack/patches/agents-embedding-dimensions.patch: ask Matryoshka embedders for 1536-wide vectors.
       EMBEDDING_SEND_DIMENSIONS: "true"
       # No calls to app.fazer.ai (announcements / update check).
@@ -227,6 +228,7 @@ services:
       - ./dialog/stages.py:/app/stages.py:ro    # level 2: the stage of the sale from those facts
       - ./dialog/policy.py:/app/policy.py:ro    # level 3: the next step of the sale (salesbot_next)
       - ./dialog/check.py:/app/check.py:ro      # level 4: every seller reply checked in code
+      - ./dialog/tariff.py:/app/tariff.py:ro    # the price for the house, computed (policy.py HANDOFF)
       - ./dialog/samples.json:/app/dialog-samples.json:ro
       - ./kb/pages:/app/kb:ro
       - gw_data:/data

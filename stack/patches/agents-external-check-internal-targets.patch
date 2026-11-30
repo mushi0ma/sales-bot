@@ -1,0 +1,61 @@
+diff --git a/src/modules/guardrails/external.ts b/src/modules/guardrails/external.ts
+index 34c4db6..df6c856 100644
+--- a/src/modules/guardrails/external.ts
++++ b/src/modules/guardrails/external.ts
+@@ -3,6 +3,7 @@ import type { BaseMessage } from "@langchain/core/messages";
+ import { contentToText } from "@/graph/message-text";
+ import { msgType } from "@/graph/trace";
+ import { redactSecretsDeep, scrubbedClip } from "@/lib/redact";
++import appConfig from "@/config";
+ import { assertSafeOutboundUrl, SsrfError } from "@/lib/ssrf";
+ import { readBodyCapped, underSignal } from "@/modules/contact-auth/check";
+ import { emitFlowEvent, type FlowContext } from "@/modules/flowlog/service";
+@@ -274,7 +275,14 @@ export async function askExternal(
+ ): Promise<ExternalAnswer> {
+   const doFetch = deps.fetchImpl ?? fetch;
+   const assertSafe =
+-    deps.assertSafe ?? ((u: string) => assertSafeOutboundUrl(u));
++    deps.assertSafe ??
++    ((u: string) =>
++      // salesbot: the checker may be a declared internal target over http (SSRF_INTERNAL_TARGETS), as for
++      // the HTTP tool and the Chatwoot client; any other private address stays blocked.
++      assertSafeOutboundUrl(u, {
++        allowHttp: true,
++        internalTargets: appConfig.ssrf.internalTargets,
++      }));
+   const ctrl = new AbortController();
+   const timer = setTimeout(
+     () => ctrl.abort(),
+diff --git a/src/modules/guardrails/settings.ts b/src/modules/guardrails/settings.ts
+index 7a9d147..8a9243b 100644
+--- a/src/modules/guardrails/settings.ts
++++ b/src/modules/guardrails/settings.ts
+@@ -266,7 +266,13 @@ export function isExternalCheckUrl(raw: string): boolean {
+   } catch {
+     return false;
+   }
+-  return url.protocol === "https:" && !url.username && !url.password;
++  if (url.username || url.password) return false;
++  // salesbot: plain http only to a single-label host (a service on the deployment's own network); the call
++  // reaches it only when it is a declared internal target (SSRF_INTERNAL_TARGETS, see ./external.ts).
++  return (
++    url.protocol === "https:" ||
++    (url.protocol === "http:" && !url.hostname.includes("."))
++  );
+ }
+ 
+ function readExternal(v: unknown): GuardrailExternalConfig {
+diff --git a/tests/modules/guardrail-external.test.ts b/tests/modules/guardrail-external.test.ts
+index 0c3660f..a388bd3 100644
+--- a/tests/modules/guardrail-external.test.ts
++++ b/tests/modules/guardrail-external.test.ts
+@@ -419,6 +419,9 @@ describe("reading the configuration", () => {
+       sendToolValues: true,
+     });
+     expect(read({ url: "http://x.example/h" }).url).toBeNull();
++    expect(read({ url: "http://group-watcher:8080/guardrail" }).url).toBe(
++      "http://group-watcher:8080/guardrail",
++    );
+     expect(read({ url: "https://a:b@x.example/h" }).url).toBeNull();
+     expect(read({ sendToolValues: false }).sendToolValues).toBe(false);
+   });

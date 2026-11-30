@@ -142,6 +142,7 @@ import extract as dialogx  # noqa: E402
 import stages as dialog_stages  # noqa: E402
 import policy as dialog_policy  # noqa: E402
 import check as dialog_check  # noqa: E402
+import tariff as dialog_tariff  # noqa: E402
 
 # Events to the orchestrator (the resident's card and funnel in Twenty): need.detected, offer.sent, dm.replied,
 # lead.handoff, optout. Set in `serve` (events/outbox.py, mounted next to this file); None in tests and CLI.
@@ -192,6 +193,8 @@ CREATE TABLE IF NOT EXISTS testers (contact_id INTEGER PRIMARY KEY, at REAL NOT 
 -- dialog/extract.py: what the person said about themselves ({field: {value, quote, message_id}}), deleted on «стоп»
 CREATE TABLE IF NOT EXISTS profiles (contact_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS dialog_seen (conv_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS guard_fixes (id INTEGER PRIMARY KEY, conv_id INTEGER, at REAL NOT NULL,
+                                        codes TEXT NOT NULL);  -- replies fixed before delivery (POST /guardrail)
 CREATE TABLE IF NOT EXISTS reply_checks (message_id INTEGER PRIMARY KEY, conv_id INTEGER NOT NULL, at REAL NOT NULL,
                                          codes TEXT NOT NULL);  -- level 4: every seller reply checked, '' = clean
 """
@@ -918,7 +921,7 @@ def catalog_sums():
         if os.path.isdir(KB_DIR):
             texts += [open(os.path.join(KB_DIR, f), encoding="utf-8").read() for f in sorted(os.listdir(KB_DIR))
                       if f.endswith(".md")]
-        SUMS = dialog_check.allowed_sums(*texts)
+        SUMS = dialog_check.allowed_sums(*texts) | dialog_tariff.sums()
     return SUMS
 
 
@@ -941,6 +944,41 @@ def review_reply(conv_id, message_id, text, contact):
         note(conv_id, dialog_check.note(issues))
         log.warning("reply check conversation=%s message=%s: %s", conv_id, message_id, ",".join(c for c, _ in issues))
     return issues
+
+
+def person_said(conv_id):
+    """The person's public messages of a private chat, newest last (for their own figures)."""
+    st, b = cw("GET", f"/conversations/{conv_id}/messages")
+    rows = (b or {}).get("payload") or [] if isinstance(b, dict) else []
+    return "\n".join(m.get("content") or "" for m in rows if m.get("message_type") == 0 and not m.get("private"))
+
+
+def guardrail(req):
+    """agents' external check (vendor docs/guardrails-external.md), before a reply is delivered: the reply with the
+    parts that break dialog/check.py cut out, or allow. Never a block. Fast path: no Chatwoot call for a clean reply."""
+    cand = req.get("candidate") or {}
+    text = cand.get("text") or ""
+    answer = {"candidateId": req.get("candidateId"), "decision": "allow"}
+    if not text.strip():
+        return answer
+    tools = "\n".join(str(t.get("result") or "") for t in req.get("toolCalls") or [])
+    sums = catalog_sums() | dialog_check.allowed_sums(tools)
+    person = req.get("customerMessage") or ""
+    decision, fixed, issues = dialog_check.guard(text, sums, person)
+    conv_id = req.get("chatwootConversationId")
+    if decision == "replace" and conv_id and any(c == "price" for c, _ in issues):
+        st, c = cw("GET", f"/conversations/{conv_id}")
+        contact = ((c or {}).get("meta") or {}).get("sender") or {} if isinstance(c, dict) else {}
+        stage = (dialog_stages.stage(load_profile(contact["id"]))
+                 if contact.get("id") and dialog_wanted(contact, False) else None)
+        decision, fixed, issues = dialog_check.guard(text, sums, person + "\n" + person_said(conv_id)[-3000:], stage)
+    if decision == "replace":
+        x("INSERT INTO guard_fixes (conv_id, at, codes) VALUES (?,?,?)",
+          (conv_id, time.time(), ",".join(c for c, _ in issues)))
+        log.warning("guardrail conversation=%s: replaced (%s)", conv_id, ",".join(c for c, _ in issues))
+        answer.update(decision="replace", text=fixed,
+                      reason="group-watcher: " + "; ".join(dialog_check.LABELS[c] for c, _ in issues))
+    return answer
 
 
 _next_written = {}  # conv_id -> the salesbot_next value this process last wrote
@@ -1173,6 +1211,14 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(404)
 
     def do_POST(self):
+        if self.path == "/guardrail":  # agents, before a seller reply is delivered; no side effect but a counter
+            raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 2_000_000))
+            try:
+                answer = guardrail(json.loads(raw))
+            except Exception:
+                log.exception("guardrail failed")  # agents' onFailure: pass delivers the reply unchecked
+                return self._reply(500)
+            return self._reply(200, json.dumps(answer, ensure_ascii=False).encode())
         if self.path != "/chatwoot":
             return self._reply(404)
         raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 2_000_000))
@@ -1237,6 +1283,8 @@ def prune(now=None):
     """Group messages are kept for the classifier's context, the FAQ and the report, not for ever: the processed
     ones older than MESSAGES_KEEP_DAYS go (the conversation itself stays in Chatwoot)."""
     cutoff = (now or time.time()) - MESSAGES_KEEP_DAYS * 86400
+    for table in ("reply_checks", "guard_fixes"):  # level 4 counters for the report: same horizon
+        db().execute(f"DELETE FROM {table} WHERE at < ?", (cutoff,))
     return db().execute("DELETE FROM messages WHERE state != 'new' AND created_at < ?", (cutoff,)).rowcount
 
 
@@ -1438,6 +1486,14 @@ def report(days=1.0):
             lines.append(f"Путь {path}: отправлено {len(po)}, медиана до предложения {round(statistics.median(pl))} с, "
                          f"ответили {share('replied')}, стоп {share('optout')}, лид {share('lead')}, "
                          f"менеджеру {share('handoff')}.")
+    gf = q("SELECT codes FROM guard_fixes WHERE at >= ?", (since,))
+    if gf:
+        fixed = {}
+        for r in gf:
+            for c in filter(None, r["codes"].split(",")):
+                fixed[c] = fixed.get(c, 0) + 1
+        lines.append(f"Исправлено до отправки: {len(gf)} ответов ("
+                     + ", ".join(f"{dialog_check.LABELS.get(k, k)} {v}" for k, v in sorted(fixed.items())) + ").")
     rc = q("SELECT codes FROM reply_checks WHERE at >= ?", (since,))
     if rc:
         flagged = {}

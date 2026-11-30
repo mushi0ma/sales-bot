@@ -790,7 +790,7 @@ def step_seller():
         "modelFallback": model_fallback(v["id"]),
         # Short balloons with "typing..." proportional to the words, fast enough not to read as a delay.
         # The pause comes before every balloon, the first included, on top of the model's own seconds: keep it short.
-        "split": {"enabled": True, "maxChars": 280, "typingWpm": 400, "minDelayMs": 300, "maxDelayMs": 1500,
+        "split": {"enabled": True, "maxChars": 280, "typingWpm": 400, "minDelayMs": 200, "maxDelayMs": 800,
                   "maxChunks": 4},
         # group-watcher writes the offer of this conversation here (watcher.py OFFER_ATTR); shown in the prompt.
         # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 9).
@@ -798,7 +798,12 @@ def step_seller():
         # salesbot_next: the next step of the sale chosen in code from those facts (dialog/policy.py, prompt rule 11).
         "attributeContext": {"conversation": ["salesbot_offer", "salesbot_next"], "contact": ["salesbot_optout", "salesbot_profile"],
                              "task": []},
+        # Level 4 before delivery: agents asks group-watcher (dialog/check.py guard()) about every reply; a broken rule
+        # comes back with the part cut out, never a block. Down or slow (15 s) = the reply goes out unchecked (pass).
+        # http to a service name needs stack/patches/agents-external-check-internal-targets.patch + SSRF_INTERNAL_TARGETS.
         "guardrails": {"enabled": True, "input": {"enabled": False}, "output": {"enabled": False}, "onFailure": "pass",
+                       "external": {"url": "http://group-watcher:8080/guardrail", "credentialRef": None,
+                                    "sendToolValues": True},
                        "factualGrounding": {"enabled": True, "action": "revise", "contextMessages": 6,
                                             "sourceTools": ["search_knowledge"], "provider": LLM_PROVIDER,
                                             "model": GROUNDING_MODEL, "credentialRef": f"vault:{v['id']}"}},

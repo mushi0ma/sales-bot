@@ -441,6 +441,36 @@ class Simulated(unittest.TestCase):
             w.EVENTS, w._spawn = old
 
 
+class Guardrail(unittest.TestCase):
+    """agents asks POST /guardrail before delivery; a broken rule comes back as a replacement, never a block."""
+
+    def setUp(self):
+        w.KB_DIR, w.SUMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kb", "pages"), None
+
+    def test_allow_and_replace(self):
+        calls = []
+        old = w.cw
+        w.cw = lambda m, path, body=None: (calls.append(path), (200, {"meta": {"sender": {"id": 5}}, "payload": []}))[1]
+        try:
+            a = w.guardrail({"candidateId": "c1", "candidate": {"text": "Тариф Lite — 12 000 тенге."}})
+            self.assertEqual(a, {"candidateId": "c1", "decision": "allow"})
+            self.assertEqual(calls, [], "a clean reply costs no Chatwoot call")
+            a = w.guardrail({"candidateId": "c2", "chatwootConversationId": 9,
+                             "candidate": {"text": "Менеджер свяжется с вами в течение часа."}})
+            self.assertEqual((a["decision"], a["text"]), ("replace", "Менеджер свяжется с вами."))
+            a = w.guardrail({"candidateId": "c3", "chatwootConversationId": 9,
+                             "toolCalls": [{"name": "search_knowledge", "result": "Тариф Макси 33 000 тенге"}],
+                             "candidate": {"text": "Макси стоит 33 000 тенге."}})
+            self.assertEqual(a["decision"], "allow", "a sum the knowledge search returned this turn")
+            a = w.guardrail({"candidateId": "c4", "chatwootConversationId": 9,
+                             "candidate": {"text": "Стоит 15 000 тенге."}})
+            self.assertEqual(a["decision"], "replace")
+            self.assertNotIn("15 000", a["text"])
+            self.assertTrue(w.q("SELECT * FROM guard_fixes WHERE conv_id=9"))
+        finally:
+            w.cw = old
+
+
 class Prune(unittest.TestCase):
     def test_old_processed_messages_go(self):
         now = time.time()
@@ -451,6 +481,11 @@ class Prune(unittest.TestCase):
         w.prune(now)
         left = {r["id"] for r in w.q("SELECT id FROM messages WHERE id IN (9001, 9002, 9003)")}
         self.assertEqual(left, {9002, 9003}, "an unprocessed batch is never lost")
+        w.x("INSERT INTO guard_fixes (conv_id, at, codes) VALUES (1, ?, 'price')", (now - 40 * 86400,))
+        w.x("INSERT INTO reply_checks (message_id, conv_id, at, codes) VALUES (9101, 1, ?, '')", (now - 40 * 86400,))
+        w.prune(now)
+        self.assertFalse(w.q("SELECT * FROM guard_fixes WHERE at < ?", (now - 30 * 86400,)))
+        self.assertFalse(w.q("SELECT * FROM reply_checks WHERE message_id=9101"))
 
 
 class HandbackRace(unittest.TestCase):
