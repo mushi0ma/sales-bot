@@ -194,6 +194,7 @@ REVIEW_OUTCOMES = [("LEAD", "Заявка", "green"), ("INTERESTED", "Интер
                    ("OPTED_OUT", "Отказ от сообщений", "red"), ("WRONG_TARGET", "Не тот адресат", "yellow"),
                    ("UNRESOLVED", "Вопрос не решён", "orange"), ("OTHER", "Другое", "purple")]
 SENTIMENTS = [("POSITIVE", "Позитивное", "green"), ("NEUTRAL", "Нейтральное", "gray"), ("NEGATIVE", "Негативное", "red")]
+TIERS = [("HOT", "Горячий", "red"), ("WARM", "Тёплый", "orange"), ("COLD", "Холодный", "blue")]
 
 
 def options(items):
@@ -233,6 +234,10 @@ def model_fields():
         ("opportunity", "reviewedAt", "Разобрано", "DATE_TIME", None),
         ("person", "lastCsat", "Удовлетворённость (прогноз 1–5)", "NUMBER", None),
         ("person", "lastSentiment", "Настроение в конце разговора", "SELECT", options(SENTIMENTS)),
+        # group-watcher/portrait.py: the rating as a buyer (0–100, its reasons in the «Портрет жильца» note)
+        ("person", "buyerScore", "Рейтинг покупателя (0–100)", "NUMBER", None),
+        ("person", "buyerTier", "Рейтинг: группа", "SELECT", options(TIERS)),
+        ("person", "portraitAt", "Портрет обновлён", "DATE_TIME", None),
     ]
 
 

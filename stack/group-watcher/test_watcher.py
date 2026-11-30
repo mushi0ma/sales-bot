@@ -124,6 +124,101 @@ class Logic(unittest.TestCase):
         self.assertEqual(w.offer_template(n)["template_params"]["processed_params"]["body"]["1"], "сосед")
 
 
+class Portrait(unittest.TestCase):
+    P = w.portraitmod
+
+    def test_rating(self):
+        score, tier, why = self.P.rating({"stated_role": "CHAIRMAN", "needs": 1, "recent_need": True, "replied": True,
+                                          "apartments": True, "interests": 1})
+        self.assertEqual(score, 35 + 8 + 6 + 15 + 5 + 10 + 4)
+        self.assertEqual(tier, "HOT")
+        self.assertEqual(sum(p for p, _ in why), score, "every point has its reason")
+        self.assertEqual(self.P.rating({"guessed_role": "CHAIRMAN", "needs": 5})[0], 17 + 24, "a guess is half; "
+                         "needs are capped")
+        self.assertEqual(self.P.rating({"stated_role": "TENANT", "conflict": True})[:2], (0, "COLD"), "never below 0")
+        self.assertEqual(self.P.rating({"opted_out": True, "stated_role": "CHAIRMAN", "needs": 3})[:2], (0, "COLD"))
+        self.assertEqual(self.P.rating({"stated_role": "OWNER", "needs": 2, "interests": 1})[1], "WARM")
+
+    def test_normalize(self):
+        p = self.P.normalize({"role_guess": "KING", "topics": [{"topic": "elevator", "count": 2},
+                                                               {"topic": "elevator", "count": 5},
+                                                               {"topic": "religion", "count": 9}],
+                              "stance": "?", "activity": ["ASKS", "ASKS", "HACKS"],
+                              "interests": [{"service": "online_voting", "why": "собрание"},
+                                            {"service": "online_voting", "why": "дубль"},
+                                            {"service": "nope", "why": ""}],
+                              "style": {"length": "LONG"}, "summary": "x" * 900}, {"online_voting"})
+        self.assertEqual(p["role_guess"], "UNKNOWN")
+        self.assertEqual(p["topics"], [{"topic": "elevator", "count": 5}], "unknown topics dropped")
+        self.assertEqual(p["stance"], "NEUTRAL")
+        self.assertEqual(p["activity"], ["ASKS"])
+        self.assertEqual([i["service"] for i in p["interests"]], ["online_voting"])
+        self.assertEqual(p["style"], {"length": "SHORT", "formal": False, "language": "ru"})
+        self.assertEqual(len(p["summary"]), 600)
+        text = self.P.line(p, 41, "WARM", [(8, "потребностей в группах: 1")])
+        self.assertTrue(text.startswith("Рейтинг 41/100 (тёплый): потребностей в группах: 1 +8"))
+        self.assertIn("**Рейтинг покупателя:** 41 из 100, тёплый",
+                      self.P.markdown(p, 41, "WARM", [(8, "x")], list(w.CATALOG.values())))
+
+    def test_build_due_and_forget(self):
+        now = time.time()
+        for i, t in enumerate(["Лифт опять не работает", "Кто знает, когда собрание?", "Лифт третий день стоит"]):
+            w.x("INSERT INTO messages (id, conv_id, inbox_id, group_name, contact_id, author, text, created_at, state) "
+                "VALUES (?,?,?,?,?,?,?,?,'done')", (7000 + i, 50, 2, "ЖК Тест", 91, "Гульнар", t, now - 100 + i))
+        w.x("INSERT OR IGNORE INTO testers (contact_id, at) VALUES (91, 0)")
+        events, attrs, seen = [], [], {}
+
+        class Fake:
+            def emit(self, type, contact_id, data=None, **kw):
+                events.append((type, contact_id, data))
+
+        def cw(method, path, body=None):
+            if method == "PATCH":
+                attrs.append(body["custom_attributes"])
+            return 200, {"payload": []}
+
+        def call(system, user, schema, model=None):
+            seen["user"], seen["system"] = user, system
+            return json.dumps({"role_guess": "OWNER", "role_evidence": "моя квартира", "topics": [
+                {"topic": "elevator", "count": 2}, {"topic": "meeting", "count": 1}], "stance": "CRITICAL",
+                "activity": ["COMPLAINS", "ASKS"], "style": {"length": "SHORT", "formal": False, "language": "ru"},
+                "interests": [{"service": "online_voting", "why": "спрашивал о собрании"}],
+                "approach": "Коротко, начать с лифта.", "summary": "Собственник, жалуется на лифт."})
+
+        old = (w.EVENTS, w.cw, w.llm_json)
+        w.EVENTS, w.cw, w.llm_json = Fake(), cw, call
+        try:
+            self.assertIn(91, w.portrait_due(now))
+            p, score, tier, why = w.build_portrait(91)
+            self.assertIn("Лифт третий день стоит", seen["user"])
+            self.assertIn("online_voting", seen["system"], "the catalog is in the prompt")
+            self.assertEqual(score, 5 + 4, "a guessed owner (half of 10) and one fitting service")
+            self.assertNotIn(91, w.portrait_due(now), "nothing new, and read just now")
+            self.assertNotIn(91, w.portrait_due(now + 7 * 3600), "nothing new even later")
+            w.x("INSERT INTO messages (id, conv_id, inbox_id, contact_id, author, text, created_at, state) "
+                "VALUES (7010, 50, 2, 91, 'Гульнар', 'Лифт починили?', ?, 'done')", (now,))
+            self.assertNotIn(91, w.portrait_due(now + 3600), "not more often than PORTRAIT_MIN_HOURS")
+            self.assertIn(91, w.portrait_due(now + 7 * 3600))
+            w.build_portrait(91)
+            self.assertIn("Прежний портрет", seen["user"])
+            self.assertNotIn("Лифт опять не работает", seen["user"], "only what is new")
+            self.assertIn("Лифт починили?", seen["user"])
+        finally:
+            w.EVENTS, w.cw, w.llm_json = old
+        self.assertEqual([e[0] for e in events], ["portrait.updated"] * 2)
+        self.assertEqual(events[0][2]["score"], 9)
+        self.assertTrue(attrs[0][w.PORTRAIT_ATTR].startswith("Рейтинг 9/100 (холодный)"))
+        old = w.cw
+        w.cw = lambda method, path, body=None: (200, {})
+        try:
+            w.forget_profile(91)
+        finally:
+            w.cw = old
+        self.assertFalse(w.q("SELECT 1 FROM portraits WHERE contact_id=91"), "«стоп» deletes the portrait")
+        w.x("DELETE FROM messages WHERE contact_id=91")
+        w.x("DELETE FROM testers WHERE contact_id=91")
+
+
 class Intake(unittest.TestCase):
     def payload(self, **k):
         p = {"event": "message_created", "id": 100, "content": "Лифт не работает третий день", "message_type": "incoming",
@@ -344,7 +439,7 @@ class Dialog(unittest.TestCase):
                 self.assertEqual(w.due_dialogs(time.time() + 3600), [], mode)
             w.opt_out(31, 90, False)
             self.assertEqual(w.load_profile(31), {}, "«стоп» deletes what they said")
-            self.assertIn(("POST", "/contacts/31/destroy_custom_attributes", {"custom_attributes": [w.PROFILE_ATTR]}),
+            self.assertIn(("POST", "/contacts/31/destroy_custom_attributes", {"custom_attributes": [w.PROFILE_ATTR, w.PORTRAIT_ATTR]}),
                           calls)
             self.assertEqual(w.process_dialog(conv, info, call=model), [], "nothing read after «стоп»")
         finally:

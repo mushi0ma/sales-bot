@@ -200,17 +200,41 @@ def add_note(ev, person_id, opp_id, old, new):
 
 
 PROFILE_NOTE = "Со слов человека"  # funnel.note_title of profile.updated
+PORTRAIT_NOTE = "Портрет жильца"  # funnel.note_title of portrait.updated
 
 
-def forget_profile_notes(person_id):
-    """Destroy the person's «Со слов человека» notes (their quotes) for good. Returns how many."""
+def destroy_notes(person_id, *prefixes):
+    """Destroy the person's notes whose title starts with one of the prefixes. Returns how many."""
     d = gql("""query($p: UUID) { noteTargets(filter: {targetPersonId: {eq: $p}}, first: 200) {
                edges { node { note { id title } } } } }""", {"p": person_id})
     ids = {e["node"]["note"]["id"] for e in d["noteTargets"]["edges"]
-           if (e["node"].get("note") or {}).get("title", "").startswith(PROFILE_NOTE)}
+           if (e["node"].get("note") or {}).get("title", "").startswith(prefixes)}
     for nid in ids:
         gql("mutation($id: UUID!) { destroyNote(id: $id) { id } }", {"id": nid})
     return len(ids)
+
+
+def forget_profile_notes(person_id):
+    """On «стоп»: the person's own words (quotes) and their portrait are destroyed for good, the rating cleared."""
+    n = destroy_notes(person_id, PROFILE_NOTE, PORTRAIT_NOTE)
+    gql("mutation($id: UUID!, $d: PersonUpdateInput!) { updatePerson(id: $id, data: $d) { id } }",
+        {"id": person_id, "d": {"buyerScore": None, "buyerTier": None, "portraitAt": None}})
+    return n
+
+
+def apply_portrait(ev, person_id):
+    """The rating on the person's fields; one «Портрет жильца» note, the new one replacing the old."""
+    d = ev.get("data") or {}
+    gql("mutation($id: UUID!, $d: PersonUpdateInput!) { updatePerson(id: $id, data: $d) { id } }",
+        {"id": person_id, "d": {"buyerScore": d.get("score"), "buyerTier": d.get("tier"),
+                                "portraitAt": iso(ev.get("at") or time.time())}})
+    destroy_notes(person_id, PORTRAIT_NOTE)
+    nid = gql("mutation($d: NoteCreateInput!) { createNote(data: $d) { id } }",
+              {"d": {"title": funnel.note_title(ev)[:140], "bodyV2": {"markdown": str(d.get("markdown") or "")[:8000]}}})[
+        "createNote"]["id"]
+    gql("mutation($d: NoteTargetCreateInput!) { createNoteTarget(data: $d) { id } }",
+        {"d": {"noteId": nid, "targetPersonId": person_id}})
+    return {"person": person_id, "opportunity": None, "stage": [None, None], "score": d.get("score")}
 
 
 def add_callback_task(ev, person_id):
@@ -227,6 +251,8 @@ def apply(ev):
     """One event onto the card. Returns a short summary for the task's output."""
     channel = funnel.channel_for(ev)
     person_id, company = upsert_person(ev, channel)
+    if ev["type"] == "portrait.updated":
+        return apply_portrait(ev, person_id)
     opp_id, old, new = move_opportunity(ev, person_id, company, channel)
     d = ev.get("data") or {}
     if ev["type"] == "call.ended" and d.get("campaign") and d.get("outcome"):

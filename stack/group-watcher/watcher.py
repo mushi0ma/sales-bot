@@ -30,6 +30,8 @@ CLI: watcher.py serve | stats | eval SAMPLES.json (classifier precision/recall o
      | faq-off ID (retire a cached answer)
      | events-backfill (replay needs, offers, replies, handoffs, opt-outs into the cards in Twenty; idempotent)
      | profile CONTACT_ID (what the person said about themselves: role, house, apartments, with quotes)
+     | portrait CONTACT_ID [--save] (portrait.py: their portrait and buyer rating; without --save nothing is written)
+     | portraits (everyone's rating, highest first)
      | dialog-eval SAMPLES.json (level 1 with the real model on labelled private-chat snippets)
      | reply-audit [PAGES] (level 4 over the seller's past replies in Chatwoot: invented sums, promised times...)
 
@@ -109,6 +111,9 @@ DIALOG_EXTRACT = E("DIALOG_EXTRACT", "testers")
 DIALOG_DEBOUNCE = float(E("DIALOG_DEBOUNCE_SECONDS", "0.8"))
 AUDIO_RETRY, AUDIO_TRIES = 1.5, 20  # a voice note without its transcription yet: read again every 1.5 s, up to 30 s
 PROFILE_ATTR = "salesbot_profile"
+# The portrait and buyer rating (portrait.py): for the operator in the contact panel; the seller bot does not see it
+# (bootstrap.py attributeContext lists what it sees).
+PORTRAIT_ATTR = "salesbot_portrait"
 # agents reads contact attributes from its own mirror, refreshed only by its bot's webhooks. A change of a conversation
 # attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
 # profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
@@ -137,6 +142,7 @@ def load_catalog(path=CATALOG_PATH):
 CATALOG = load_catalog()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off sys.path
 import faq as faqmod  # noqa: E402
+import portrait as portraitmod  # noqa: E402
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dialog"))  # repo layout; /app in the image
 import extract as dialogx  # noqa: E402
@@ -209,7 +215,7 @@ def db():
     if _db is None:
         _db = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None)
         _db.row_factory = sqlite3.Row
-        _db.executescript(SCHEMA + faqmod.SCHEMA)
+        _db.executescript(SCHEMA + faqmod.SCHEMA + portraitmod.SCHEMA)
         faqmod.Faq.migrate(_db)
     return _db
 
@@ -845,9 +851,9 @@ def load_profile(contact_id):
     return json.loads(r[0]["data"]) if r else {}
 
 
-def llm_json(system, user, schema):
+def llm_json(system, user, schema, model=None):
     st, b = _http("POST", f"{LLM_URL}/chat/completions", {
-        "model": LLM_MODEL, "temperature": 0,
+        "model": model or LLM_MODEL, "temperature": 0,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "profile", "schema": schema, "strict": True}},
     }, {"Authorization": f"Bearer {LLM_KEY}"}, timeout=60)
@@ -1014,9 +1020,117 @@ def write_next(conv_id, profile, stamp=False):
 
 
 def forget_profile(contact_id):
+    """The person's stated facts and their portrait: gone on «стоп» (the card's notes go with the optout event)."""
     x("DELETE FROM profiles WHERE contact_id=?", (contact_id,))
-    st, _ = cw("POST", f"/contacts/{contact_id}/destroy_custom_attributes", {"custom_attributes": [PROFILE_ATTR]})
+    x("DELETE FROM portraits WHERE contact_id=?", (contact_id,))
+    st, _ = cw("POST", f"/contacts/{contact_id}/destroy_custom_attributes",
+               {"custom_attributes": [PROFILE_ATTR, PORTRAIT_ATTR]})
     return st
+
+
+# ---------------------------------------------------------------- portrait and buyer rating (portrait.py)
+
+def portrait_due(now=None):
+    """Contacts whose portrait is due, most new messages first: new group messages since their portrait (or new
+    needs or stated facts), not read in the last PORTRAIT_MIN_HOURS, not opted out; testers only unless PORTRAIT=all.
+    A first portrait waits for PORTRAIT_MIN_MESSAGES group messages."""
+    now = now or time.time()
+    rows = q("""SELECT m.contact_id AS cid, COUNT(*) AS n, MAX(m.id) AS last, p.seen_msg AS seen, p.updated_at AS at,
+                       (SELECT MAX(found_at) FROM needs WHERE contact_id = m.contact_id) AS need_at,
+                       (SELECT updated_at FROM profiles WHERE contact_id = m.contact_id) AS facts_at
+                FROM messages m LEFT JOIN portraits p ON p.contact_id = m.contact_id
+                WHERE m.contact_id NOT IN (SELECT contact_id FROM optout) GROUP BY m.contact_id""")
+    due = []
+    for r in rows:
+        if portraitmod.MODE == "testers" and not q("SELECT 1 FROM testers WHERE contact_id=?", (r["cid"],)):
+            continue
+        if r["at"] is None:
+            if r["n"] >= portraitmod.MIN_MESSAGES:
+                due.append((r["n"], r["cid"]))
+            continue
+        if now - r["at"] < portraitmod.MIN_HOURS * 3600:
+            continue
+        new = q("SELECT COUNT(*) AS n FROM messages WHERE contact_id=? AND id>?", (r["cid"], r["seen"]))[0]["n"]
+        if new or (r["need_at"] or 0) > r["at"] or (r["facts_at"] or 0) > r["at"]:
+            due.append((new, r["cid"]))
+    return [cid for _, cid in sorted(due, reverse=True)]
+
+
+def dm_lines(contact_id, offer_convs):
+    """(the person's last lines in their private chats, whether they wrote in a chat where we sent an offer)."""
+    st, b = cw("GET", f"/contacts/{contact_id}/conversations")
+    convs = [c for c in ((b or {}).get("payload") or [] if st == 200 and isinstance(b, dict) else [])
+             if c.get("group_type") != "group"]
+    lines, replied = [], False
+    for c in sorted(convs, key=lambda c: -(c.get("last_activity_at") or 0))[:3]:
+        st, m = cw("GET", f"/conversations/{c['id']}/messages")
+        rows = (m or {}).get("payload") or [] if st == 200 and isinstance(m, dict) else []
+        said = [dialogx.message_text(r) for r in rows if r.get("message_type") == 0 and not r.get("private")]
+        said = [t for t in said if t.strip()]
+        replied = replied or (bool(said) and c["id"] in offer_convs)
+        lines += said
+    return lines[-20:], replied
+
+
+def build_portrait(contact_id, write=True, call=None):
+    """Read what is new about the person, update their portrait and rating. Returns (portrait, score, tier, why)
+    or None (opted out, nothing to read)."""
+    if opted_out(contact_id):
+        return None
+    row = q("SELECT data, seen_msg FROM portraits WHERE contact_id=?", (contact_id,))
+    prev, seen = (json.loads(row[0]["data"]), row[0]["seen_msg"]) if row else (None, 0)
+    msgs = list(reversed(q("SELECT id, text, group_name, created_at, author FROM messages WHERE contact_id=? AND id>? "
+                           "ORDER BY id DESC LIMIT 60", (contact_id, seen))))
+    needs = q("SELECT service, quote, message_at, offer_conv_id FROM needs WHERE contact_id=? ORDER BY id DESC LIMIT 10",
+              (contact_id,))
+    profile = load_profile(contact_id)
+    lines, replied = dm_lines(contact_id, {n["offer_conv_id"] for n in needs if n["offer_conv_id"]})
+    if not (prev or msgs or lines):
+        return None
+    cat = list(CATALOG.values())
+    ids = [s["id"] for s in cat]
+    system = portraitmod.PROMPT.format(catalog="\n".join(f"- {s['id']}: {s['name']}. {s.get('what', '')[:200]}"
+                                                          for s in cat))
+    user = portraitmod.build_input(prev, [dict(m) for m in msgs], lines, dialogx.summary(profile) if profile else "",
+                                   [dict(n) for n in needs])
+    raw = (call or llm_json)(system, user, portraitmod.llm_schema(ids), portraitmod.MODEL or None)
+    p = portraitmod.normalize(json.loads(raw), set(ids))
+    value = lambda f: (profile.get(f) or {}).get("value")
+    now = time.time()
+    score, tier, why = portraitmod.rating({
+        "opted_out": opted_out(contact_id), "stated_role": value("role"), "guessed_role": p["role_guess"],
+        "needs": len(needs), "recent_need": any(n["message_at"] > now - 14 * 86400 for n in needs),
+        "interests": len(p["interests"]), "replied": replied, "house": bool(value("house")),
+        "apartments": bool(value("apartments")), "organizes": "ORGANIZES" in p["activity"],
+        "conflict": p["stance"] == "CONFLICT"})
+    if write and not opted_out(contact_id):  # «стоп» may have come during the model call
+        last = max([m["id"] for m in msgs] + [seen])
+        x("INSERT OR REPLACE INTO portraits (contact_id, data, score, tier, why, seen_msg, updated_at) "
+          "VALUES (?,?,?,?,?,?,?)", (contact_id, json.dumps(p, ensure_ascii=False), score, tier,
+                                     json.dumps(why, ensure_ascii=False), last, now))
+        text = portraitmod.line(p, score, tier, why)
+        st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {PORTRAIT_ATTR: text}})
+        if st >= 300:
+            log.warning("portrait contact=%s: attribute HTTP %s", contact_id, st)
+        author = next((m["author"] for m in reversed(msgs) if m["author"]), None)
+        emit("portrait.updated", contact_id, {
+            "score": score, "tier": tier, "why": why, "line": text, "role_guess": p["role_guess"],
+            "markdown": portraitmod.markdown(p, score, tier, why, cat)}, name=author)
+        log.info("portrait contact=%s score=%s tier=%s", contact_id, score, tier)
+    return p, score, tier, why
+
+
+def portrait_tick():
+    if portraitmod.MODE == "off":
+        return []
+    done = []
+    for cid in portrait_due()[:portraitmod.PER_RUN]:
+        try:
+            if build_portrait(cid):
+                done.append(cid)
+        except Exception as e:  # the model or Chatwoot down: the next run tries again
+            log.warning("portrait contact=%s: %s", cid, str(e)[:200])
+    return done
 
 
 # ---------------------------------------------------------------- a handed-off private chat nobody answers
@@ -1309,10 +1423,13 @@ def prune(now=None):
 
 
 def loop():
-    last_prune = 0
+    last_prune = last_portrait = 0
     while True:
         time.sleep(BATCH_SECONDS)
         try:
+            if time.time() - last_portrait > portraitmod.EVERY:
+                last_portrait = time.time()
+                portrait_tick()
             if time.time() - last_prune > 3600:
                 last_prune = time.time()
                 n = prune()
@@ -1589,6 +1706,15 @@ def main():
         dialog_evaluate(sys.argv[2])
     elif cmd == "profile" and len(sys.argv) == 3 and sys.argv[2].isdigit():
         print(json.dumps(load_profile(int(sys.argv[2])), ensure_ascii=False, indent=2))
+    elif cmd == "portrait" and len(sys.argv) >= 3 and sys.argv[2].isdigit():
+        r = build_portrait(int(sys.argv[2]), write="--save" in sys.argv)
+        print(json.dumps(r and {"portrait": r[0], "score": r[1], "tier": r[2], "why": r[3]}, ensure_ascii=False,
+                         indent=2))
+    elif cmd == "portraits":
+        for r in q("SELECT contact_id, score, tier, data, datetime(updated_at,'unixepoch') AS at FROM portraits "
+                   "ORDER BY score DESC"):
+            print(f"{r['score']:>3} {portraitmod.TIERS[r['tier']]:<9} contact {r['contact_id']:<5} {r['at']}  "
+                  f"{json.loads(r['data']).get('summary', '')[:150]}")
     elif cmd == "events-backfill":
         db()
         backfill_events()

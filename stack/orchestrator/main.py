@@ -25,7 +25,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("orchestrator")
 TOKEN = os.environ.get("ORCH_TOKEN", "")
 TYPES = ["need.detected", "offer.sent", "dm.replied", "lead.qualified", "lead.handoff", "optout", "call.ended",
-         "profile.updated"]
+         "profile.updated", "portrait.updated"]
 OTHER_TYPES = ["review.rated"]  # not about the card: the analyst only
 DB = sqlite3.connect(os.environ.get("DB_PATH", "/data/processed.db"), check_same_thread=False, isolation_level=None)
 DB.execute("CREATE TABLE IF NOT EXISTS done (event_id TEXT NOT NULL, role TEXT NOT NULL, at REAL NOT NULL, "

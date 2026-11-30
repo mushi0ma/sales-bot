@@ -18,10 +18,11 @@ EVENT_STAGE = {
     "optout": "LOST",
     "call.ended": None,  # a lead on the call makes it LEAD (stage_for below); a campaign call is not a sale
     "profile.updated": None,  # role, house, apartments from the person's words (dialog/extract.py): the card only
+    "portrait.updated": None,  # the portrait and buyer rating (group-watcher/portrait.py): the person's fields only
 }
 
 CHANNEL = {"need.detected": "WA_GROUP", "offer.sent": "WA_DM", "dm.replied": "WA_DM", "lead.qualified": "WA_DM",
-           "lead.handoff": "WA_DM", "optout": None, "profile.updated": "WA_DM"}
+           "lead.handoff": "WA_DM", "optout": None, "profile.updated": "WA_DM", "portrait.updated": None}
 
 
 def stage_for(event):
@@ -80,6 +81,8 @@ def note_title(event):
         return "Отказался от сообщений («стоп»)"
     if t == "profile.updated":
         return "Со слов человека: " + (d.get("profile") or "данные")
+    if t == "portrait.updated":
+        return f"Портрет жильца: рейтинг {d.get('score')} из 100"
     if t == "call.ended":
         kind = "Исходящий звонок" if d.get("direction") == "out" else "Входящий звонок"
         if d.get("campaign_title"):

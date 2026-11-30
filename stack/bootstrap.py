@@ -1025,6 +1025,7 @@ GW_URL = "http://group-watcher:8080/chatwoot"
 GW_LABEL = "salesbot-watch"
 OPTOUT_ATTR = "salesbot_optout"
 PROFILE_ATTR = "salesbot_profile"  # watcher.py: role, house, apartments from the person's words
+PORTRAIT_ATTR = "salesbot_portrait"  # watcher.py + portrait.py: portrait and buyer rating, for the operator only
 GW_RUBY = r'''
 require 'json'; require 'securerandom'
 acc = Account.find(ENV.fetch('CW_ACCOUNT_ID').to_i)
@@ -1073,6 +1074,13 @@ def step_group_watcher():
             "attribute_display_type": "text", "attribute_model": "contact_attribute",
             "attribute_description": "Роль, дом и число квартир из лички, проверенные по словам человека (group-watcher)"})
     print(f"  contact attribute '{PROFILE_ATTR}': HTTP {st}")
+    if not any(d.get("attribute_key") == PORTRAIT_ATTR for d in defs):
+        st, _ = cw_api("POST", "/custom_attribute_definitions", {
+            "attribute_display_name": "Портрет и рейтинг (ИИ)", "attribute_key": PORTRAIT_ATTR,
+            "attribute_display_type": "text", "attribute_model": "contact_attribute",
+            "attribute_description": "Рейтинг покупателя 0–100 с причинами, темы, как говорить; по сообщениям в чатах "
+                                     "дома (group-watcher, portrait.py). Только для менеджера, продавец не видит"})
+    print(f"  contact attribute '{PORTRAIT_ATTR}': HTTP {st}")
     st, b = cw_api("GET", "/webhooks")
     hooks = (b or {}).get("payload", {}).get("webhooks", []) if isinstance(b, dict) else []
     hook = next((h for h in hooks if h.get("url") == GW_URL), None)

@@ -77,6 +77,24 @@ class Cards(unittest.TestCase):
                          (True, "UNKNOWN", None, None))
         destroyed = [v["id"] for q, v in fake.calls if v and set(v) == {"id"} and q.startswith("mutation")]
         self.assertEqual(destroyed, ["n1"], "only the profile notes, the rest of the timeline stays")
+        cleared = [v["d"] for q, v in fake.calls if v and "d" in v and "buyerScore" in v["d"]]
+        self.assertEqual(cleared, [{"buyerScore": None, "buyerTier": None, "portraitAt": None}])
+
+    def test_portrait_replaces_its_note(self):
+        fake = FakeTwenty(person={"id": "p1", "companyId": None, "optOut": False, "residentRole": "CHAIRMAN",
+                                  "phones": {}},
+                          notes=[{"id": "n1", "title": "Портрет жильца: рейтинг 40 из 100"},
+                                 {"id": "n2", "title": "Потребность в группе: Онлайн-голосование"}])
+        cards.gql = fake
+        out = cards.apply(ev("portrait.updated", score=79, tier="HOT", markdown="**Рейтинг покупателя:** 79"))
+        self.assertEqual(out["score"], 79)
+        fields = [v["d"] for q, v in fake.calls if v and "d" in v and "buyerScore" in v["d"]]
+        self.assertEqual((fields[0]["buyerScore"], fields[0]["buyerTier"]), (79, "HOT"))
+        destroyed = [v["id"] for q, v in fake.calls if v and set(v) == {"id"} and q.startswith("mutation")]
+        self.assertEqual(destroyed, ["n1"], "the old portrait goes, the timeline stays")
+        notes = [v["d"]["title"] for q, v in fake.calls if v and "d" in v and "title" in v["d"]]
+        self.assertEqual(notes, ["Портрет жильца: рейтинг 79 из 100"])
+        self.assertFalse([1 for q, v in fake.calls if v and "d" in v and "stage" in v["d"]], "no stage change")
 
 
 if __name__ == "__main__":
