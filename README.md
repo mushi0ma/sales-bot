@@ -55,7 +55,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
 | `stack/bootstrap.py` | настройка Chatwoot и agents: агенты, инструменты, база знаний, вебхуки |
 | `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 16 для продавца; живая личка с голосовыми и фото, группа и звонки: `live_dm.py`, `live_group.py`, `live_call.py` |
-| `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage |
+| `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage и проверка восстановления из него |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
 `stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`

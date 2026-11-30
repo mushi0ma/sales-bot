@@ -39,7 +39,7 @@ install -d -o "$owner" -g "$owner" -m 0750 /srv/salesbot
 # Nightly database backup to the bucket (deploy/vm/backup.sh), 03:15 local VM time (UTC).
 cat > /etc/systemd/system/salesbot-backup.service <<UNIT
 [Unit]
-Description=salesbot: dump Postgres databases to Cloud Storage
+Description=salesbot: back up databases and files to Cloud Storage
 After=docker.service
 [Service]
 Type=oneshot

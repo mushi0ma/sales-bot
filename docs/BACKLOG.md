@@ -34,7 +34,6 @@
 
 ## Эксплуатация
 
-- Проверить восстановление из бэкапа на пустой копии.
 - Окно приёма показаний 20–25 инструмент `submit_meter_reading` не проверяет.
 - Отправить upstream: `dimensions` эмбеддингов (fazer-ai/agents), `call.start` со `stream`
   (fazer-ai/whatsapp-connector).

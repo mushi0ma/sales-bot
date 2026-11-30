@@ -17,7 +17,8 @@
 | `deploy/vendor.lock` | исходники fazer.ai, закреплённые по коммиту |
 | `deploy/vm/provision.sh` | разовая подготовка ВМ: Docker из apt, ротация логов, swap, каталог стека, таймер бэкапа |
 | `deploy/vm/fetch-vendor.sh` | клонирует `vendor/` по `vendor.lock` и накладывает `stack/patches` |
-| `deploy/vm/backup.sh` | ночной `pg_dump` обеих баз прямо в `gs://<бакет>/backups/` (хранение 30 дней) |
+| `deploy/vm/backup.sh`, `snapshot.py` | ночной бэкап баз, SQLite сервисов и файлов прямо в `gs://<бакет>/backups/` (хранение 30 дней) |
+| `deploy/vm/restore-check.sh` | восстанавливает бэкап в изолированную копию и проверяет её, живой стек не трогает |
 | `stack/docker-compose.yml` | стек; подключает `stack/platform.yml` (Twenty, Hatchet, Langfuse, их Postgres, Redis, ClickHouse, MinIO) |
 | `stack/platform/setup.py` | первая настройка платформы: токен Hatchet, рабочее пространство и ключ Twenty, поля и стадии карточек |
 | `stack/orchestrator/` | события → Hatchet → роли; первая роль `card`: карточка жильца в Twenty (`cards.py`), воронка (`funnel.py`) |
@@ -580,9 +581,51 @@ group-watcher уже умеет оба пути, нужен только inbox.
 
 ## Бэкап
 
-Ночью (03:15 UTC, таймер `salesbot-backup`) `deploy/vm/backup.sh` выгружает базы Chatwoot (`chatwoot_production`),
-agents и Twenty (карточки) прямо в бакет,
-без записи на диск. БД WhatsApp-коннектора не выгружается (это секрет, см. выше).
+Ночью (03:15 UTC, таймер `salesbot-backup`) `deploy/vm/backup.sh` пишет в `gs://<бакет>/backups/<время UTC>/`
+прямо из контейнеров, без записи на диск:
+
+- `*.dump`: `pg_dump -Fc` баз Chatwoot (`chatwoot_production`), agents и Twenty;
+- `<сервис>.tgz`: SQLite group-watcher (потребности, предложения, отписки, воронка), voice (звонки, лиды, кампании),
+  tickets, orchestrator, tg-userbot. `deploy/vm/snapshot.py` копирует базы через backup API SQLite (запись в момент
+  копии не рвёт файл) и сохраняет владельца и права каждого файла;
+- `chatwoot-storage.tgz`, `twenty-storage.tgz`: вложения (голосовые, фото) и файлы карточек.
+
+Не выгружаются, намеренно: сессии WhatsApp и Telegram (секреты; после восстановления новый QR и новый вход),
+трассы Langfuse, запуски Hatchet, очереди Redis. Сбой одной части не останавливает остальные, код выхода сообщает о нём.
+
+**Проверка восстановления** (после изменений схемы или раз в месяц; около 3 минут, нужен запас памяти около 3 ГБ):
+
+```sh
+deploy/ssh.sh 'bash /srv/salesbot/deploy/vm/restore-check.sh'    # последний бэкап, или время бэкапа аргументом
+```
+
+Скрипт поднимает копию в контейнерах `rc-*` в сети без интернета, из тех же образов, что и живой стек, базы в tmpfs,
+и удаляет всё в конце. Проверяет: дампы восстанавливаются без ошибок, все таблицы на месте, строк столько же,
+сколько в живых базах (записанное после бэкапа видно как разница); SQLite проходит `integrity_check`, владельцы
+файлов совпадают; Chatwoot читает копию (нет незапущенных миграций, файлы всех вложений на месте); agents
+поднимается на копии; API Twenty на копии отвечает живым ключом (ключи шифрования из Secret Manager подходят).
+Итог: `RESTORE CHECK OK` и код 0.
+
+**Восстановление на новой ВМ** (порядок тот же, что в проверке):
+
+1. Подготовка ВМ и стека как в начале этого файла, до `render-env.sh` включительно: секреты те же, из Secret Manager.
+2. `docker compose up -d cw-postgres agents-postgres platform-postgres` (пустые серверы; `platform/pg-init.sh` создаёт
+   роли и базы Twenty, Hatchet, Langfuse).
+3. Роль agents, на которую ссылаются политики RLS, создаётся до восстановления:
+   `docker compose run --rm --no-deps agents bun scripts/db-bootstrap.ts`.
+4. Базы, `B=gs://<бакет>/backups/<время>`:
+   ```sh
+   gcloud storage cat $B/chatwoot_production.dump | docker compose exec -T cw-postgres pg_restore -U postgres -d chatwoot_production
+   gcloud storage cat $B/fazerai_agents_db.dump | docker compose exec -T agents-postgres pg_restore -U postgres -d fazerai_agents_db --clean --if-exists
+   gcloud storage cat $B/twenty.dump | docker compose exec -T platform-postgres pg_restore -U postgres -d twenty
+   ```
+5. Тома: `docker compose create`, затем для каждого архива
+   `gcloud storage cat $B/group-watcher.tgz | docker run --rm -i -v salesbot_gw_data:/data alpine tar -xz -C /data`
+   (voice → `salesbot_voice_data`, tickets → `salesbot_tickets_data`, orchestrator → `salesbot_orchestrator_data`,
+   tg-userbot → `salesbot_tgu_data`, chatwoot-storage → `salesbot_cw_storage`, twenty-storage → `salesbot_twenty_storage`).
+   tar от root восстанавливает владельцев.
+6. `docker compose up -d`, затем WhatsApp: новый QR в inbox; Telegram: заново вход userbot
+   (`docker compose --profile tg-userbot run --rm -it tg-userbot login`).
 
 ## Внешние обращения стека
 
