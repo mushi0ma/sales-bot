@@ -159,7 +159,22 @@ def rating(sig):
     if sig.get("conflict"):
         why.append((-5, "в конфликте с управлением"))
     score = max(0, min(100, sum(p for p, _ in why)))
-    return score, "HOT" if score >= 60 else "WARM" if score >= 30 else "COLD", why
+    return score, tier_of(score), why
+
+
+def tier_of(score):
+    return None if score is None else "HOT" if score >= 60 else "WARM" if score >= 30 else "COLD"
+
+
+# What the dialog with us already shows (a reply, facts they gave us in private): the rating counts them, so a
+# check of the rating against outcomes uses the score without them (prior), from what the groups alone show.
+AFTER_CONTACT = ("replied", "house", "apartments")
+
+
+def prior(sig):
+    """The score from the groups alone: the role only as guessed in the chat, no reply, no stated facts."""
+    s = dict(sig, stated_role=None, **{k: False for k in AFTER_CONTACT})
+    return rating(s)[0]
 
 
 def line(p, score, tier, why):

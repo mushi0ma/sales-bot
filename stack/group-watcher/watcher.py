@@ -32,6 +32,7 @@ CLI: watcher.py serve | stats | eval SAMPLES.json (classifier precision/recall o
      | profile CONTACT_ID (what the person said about themselves: role, house, apartments, with quotes)
      | portrait CONTACT_ID [--save] (portrait.py: their portrait and buyer rating; without --save nothing is written)
      | portraits (everyone's rating, highest first)
+     | rating-report (the rating from the groups alone against offers, replies, leads, opt-outs: is it right?)
      | dialog-eval SAMPLES.json (level 1 with the real model on labelled private-chat snippets)
      | reply-audit [PAGES] (level 4 over the seller's past replies in Chatwoot: invented sums, promised times...)
 
@@ -114,6 +115,7 @@ PROFILE_ATTR = "salesbot_profile"
 # The portrait and buyer rating (portrait.py): for the operator in the contact panel; the seller bot does not see it
 # (bootstrap.py attributeContext lists what it sees).
 PORTRAIT_ATTR = "salesbot_portrait"
+CW_PUBLIC = E("CW_PUBLIC_URL", "").rstrip("/")  # links in the operator's hints
 # agents reads contact attributes from its own mirror, refreshed only by its bot's webhooks. A change of a conversation
 # attribute sends conversation_updated, which carries the contact with its new attributes: so after writing the
 # profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
@@ -143,6 +145,7 @@ CATALOG = load_catalog()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off sys.path
 import faq as faqmod  # noqa: E402
 import portrait as portraitmod  # noqa: E402
+import hints as hintsmod  # noqa: E402
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dialog"))  # repo layout; /app in the image
 import extract as dialogx  # noqa: E402
@@ -202,6 +205,11 @@ CREATE TABLE IF NOT EXISTS profiles (contact_id INTEGER PRIMARY KEY, data TEXT N
 CREATE TABLE IF NOT EXISTS dialog_seen (conv_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS guard_fixes (id INTEGER PRIMARY KEY, conv_id INTEGER, at REAL NOT NULL,
                                         codes TEXT NOT NULL);  -- replies fixed before delivery (POST /guardrail)
+-- a seller handoff (its private note), for the rating report: did hot residents become leads more often
+CREATE TABLE IF NOT EXISTS handoffs (conv_id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL, at REAL NOT NULL);
+-- the rating of someone who said «стоп», without who they were (their portrait is deleted): for the rating report
+CREATE TABLE IF NOT EXISTS optout_tiers (tier TEXT, prior TEXT, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS hints_sent (at REAL NOT NULL, trigger TEXT NOT NULL, contact_id INTEGER);
 CREATE TABLE IF NOT EXISTS reply_checks (message_id INTEGER PRIMARY KEY, conv_id INTEGER NOT NULL, at REAL NOT NULL,
                                          codes TEXT NOT NULL);  -- level 4: every seller reply checked, '' = clean
 """
@@ -217,6 +225,8 @@ def db():
         _db.row_factory = sqlite3.Row
         _db.executescript(SCHEMA + faqmod.SCHEMA + portraitmod.SCHEMA)
         faqmod.Faq.migrate(_db)
+        if "prior" not in {c[1] for c in _db.execute("PRAGMA table_info(portraits)")}:
+            _db.execute("ALTER TABLE portraits ADD COLUMN prior INTEGER")
     return _db
 
 
@@ -582,6 +592,10 @@ def handle_need(need, mode=None):
 def opt_out(contact_id, conv_id=None, individual=False):
     first = not q("SELECT 1 FROM optout WHERE contact_id=?", (contact_id,))
     x("INSERT OR IGNORE INTO optout (contact_id, at) VALUES (?,?)", (contact_id, time.time()))
+    pr = q("SELECT tier, prior FROM portraits WHERE contact_id=?", (contact_id,))
+    if pr:  # the rating report keeps only how the rating stood, not who it was
+        x("INSERT INTO optout_tiers (tier, prior, at) VALUES (?,?,?)",
+          (pr[0]["tier"], portraitmod.tier_of(pr[0]["prior"]), time.time()))
     x("DELETE FROM messages WHERE contact_id=?", (contact_id,))
     FAQ.forget_contact(contact_id)
     forget_profile(contact_id)
@@ -1077,8 +1091,9 @@ def build_portrait(contact_id, write=True, call=None):
     or None (opted out, nothing to read)."""
     if opted_out(contact_id):
         return None
-    row = q("SELECT data, seen_msg FROM portraits WHERE contact_id=?", (contact_id,))
+    row = q("SELECT data, seen_msg, tier FROM portraits WHERE contact_id=?", (contact_id,))
     prev, seen = (json.loads(row[0]["data"]), row[0]["seen_msg"]) if row else (None, 0)
+    was_hot = bool(row) and row[0]["tier"] == "HOT"
     msgs = list(reversed(q("SELECT id, text, group_name, created_at, author FROM messages WHERE contact_id=? AND id>? "
                            "ORDER BY id DESC LIMIT 60", (contact_id, seen))))
     needs = q("SELECT service, quote, message_at, offer_conv_id FROM needs WHERE contact_id=? ORDER BY id DESC LIMIT 10",
@@ -1097,17 +1112,17 @@ def build_portrait(contact_id, write=True, call=None):
     p = portraitmod.normalize(json.loads(raw), set(ids))
     value = lambda f: (profile.get(f) or {}).get("value")
     now = time.time()
-    score, tier, why = portraitmod.rating({
-        "opted_out": opted_out(contact_id), "stated_role": value("role"), "guessed_role": p["role_guess"],
-        "needs": len(needs), "recent_need": any(n["message_at"] > now - 14 * 86400 for n in needs),
-        "interests": len(p["interests"]), "replied": replied, "house": bool(value("house")),
-        "apartments": bool(value("apartments")), "organizes": "ORGANIZES" in p["activity"],
-        "conflict": p["stance"] == "CONFLICT"})
+    sig = {"opted_out": opted_out(contact_id), "stated_role": value("role"), "guessed_role": p["role_guess"],
+           "needs": len(needs), "recent_need": any(n["message_at"] > now - 14 * 86400 for n in needs),
+           "interests": len(p["interests"]), "replied": replied, "house": bool(value("house")),
+           "apartments": bool(value("apartments")), "organizes": "ORGANIZES" in p["activity"],
+           "conflict": p["stance"] == "CONFLICT"}
+    score, tier, why = portraitmod.rating(sig)
     if write and not opted_out(contact_id):  # «стоп» may have come during the model call
         last = max([m["id"] for m in msgs] + [seen])
-        x("INSERT OR REPLACE INTO portraits (contact_id, data, score, tier, why, seen_msg, updated_at) "
-          "VALUES (?,?,?,?,?,?,?)", (contact_id, json.dumps(p, ensure_ascii=False), score, tier,
-                                     json.dumps(why, ensure_ascii=False), last, now))
+        x("INSERT OR REPLACE INTO portraits (contact_id, data, score, tier, why, seen_msg, updated_at, prior) "
+          "VALUES (?,?,?,?,?,?,?,?)", (contact_id, json.dumps(p, ensure_ascii=False), score, tier,
+                                       json.dumps(why, ensure_ascii=False), last, now, portraitmod.prior(sig)))
         text = portraitmod.line(p, score, tier, why)
         st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {PORTRAIT_ATTR: text}})
         if st >= 300:
@@ -1117,7 +1132,88 @@ def build_portrait(contact_id, write=True, call=None):
             "score": score, "tier": tier, "why": why, "line": text, "role_guess": p["role_guess"],
             "markdown": portraitmod.markdown(p, score, tier, why, cat)}, name=author)
         log.info("portrait contact=%s score=%s tier=%s", contact_id, score, tier)
+        if tier == "HOT" and not was_hot and hintsmod.OPERATOR_CONVS:
+            conv = max((n["offer_conv_id"] for n in needs if n["offer_conv_id"]), default=None)
+            _spawn(send_hint, "hot", contact_id, conv, author, p.get("summary", ""), True, False)
     return p, score, tier, why
+
+
+# ---------------------------------------------------------------- hints for the operator (hints.py)
+
+HINT_THROTTLE = hintsmod.Throttle()
+
+
+def chat_turns(rows):
+    """[(who, text)] of a private chat's public messages, oldest first."""
+    out = []
+    for m in sorted(rows, key=lambda m: m.get("id") or 0):
+        if m.get("private") or m.get("message_type") not in (0, 1):
+            continue
+        t = dialogx.message_text(m).strip()
+        if t:
+            out.append(("Жилец" if m["message_type"] == 0 else "e-KNOT", t))
+    return out
+
+
+def hints_allowed(contact_id):
+    if hintsmod.MODE == "off":
+        return False
+    return hintsmod.MODE == "all" or bool(q("SELECT 1 FROM testers WHERE contact_id=?", (contact_id,)))
+
+
+def make_hint(trigger, contact_id, conv_id=None, who=None, extra="", call=None):
+    """(hint, what the check cut, (score, tier) or None) for this person now."""
+    rows, next_step = [], ""
+    if conv_id:
+        st, b = cw("GET", f"/conversations/{conv_id}/messages")
+        rows = (b or {}).get("payload") or [] if st == 200 and isinstance(b, dict) else []
+        st, c = cw("GET", f"/conversations/{conv_id}")
+        next_step = ((c or {}).get("custom_attributes") or {}).get(NEXT_ATTR) or "" if st == 200 and isinstance(c, dict) \
+            else ""
+    turns = chat_turns(rows)
+    profile = load_profile(contact_id)
+    pr = q("SELECT data, score, tier, why FROM portraits WHERE contact_id=?", (contact_id,))
+    pline = portraitmod.line(json.loads(pr[0]["data"]), pr[0]["score"], pr[0]["tier"], json.loads(pr[0]["why"])) \
+        if pr else ""
+    cat = list(CATALOG.values())
+    system = hintsmod.PROMPT.format(catalog="\n".join(f"- {s['name']}: {s.get('what', '')[:300]}" for s in cat))
+    user = hintsmod.build_input(trigger, who, pline, dialogx.summary(profile) if profile else "", next_step, turns,
+                                extra)
+    hint = hintsmod.parse((call or llm_json)(system, user, hintsmod.SCHEMA, hintsmod.MODEL))
+    person_text = "\n".join(t for w, t in turns if w == "Жилец")
+    hint, cut = hintsmod.checked(hint, dialog_check.guard, catalog_sums(), person_text,
+                                 dialog_stages.stage(profile) if profile else None)
+    return hint, cut, ((pr[0]["score"], pr[0]["tier"]) if pr else None)
+
+
+def send_hint(trigger, contact_id, conv_id=None, who=None, extra="", to_operator=True, note_here=True, call=None):
+    """Make the hint and deliver it: a private note in the chat and/or the operator's own chats. None if not sent."""
+    if opted_out(contact_id) or hintsmod.MODE == "off" or (trigger != "ask" and not hints_allowed(contact_id)):
+        return None
+    if not (note_here and conv_id) and not (to_operator and hintsmod.OPERATOR_CONVS):
+        return None
+    if not HINT_THROTTLE.ok((conv_id or contact_id, trigger)):
+        return None
+    hint, cut, rated = make_hint(trigger, contact_id, conv_id, who, extra, call)
+    if not hint["say"]:
+        return None
+    score, label = (rated[0], portraitmod.TIERS[rated[1]]) if rated else (None, None)
+    if note_here and conv_id:
+        note(conv_id, hintsmod.note_text(hint, trigger, score, label, cut))
+    if to_operator and CW_PUBLIC:
+        link = (f"{CW_PUBLIC}/app/accounts/{CW_ACCOUNT_ID}/conversations/{conv_id}" if conv_id else
+                f"{CW_PUBLIC}/app/accounts/{CW_ACCOUNT_ID}/contacts/{contact_id}")
+    else:
+        link = ""
+    if to_operator:
+        for oc in hintsmod.OPERATOR_CONVS:  # a public message there reaches the operator's phone
+            st, _ = cw("POST", f"/conversations/{oc}/messages",
+                       {"content": hintsmod.dm_text(hint, trigger, who, link, score, label)})
+            if st not in (200, 201):
+                log.warning("hint to the operator's chat %s: HTTP %s", oc, st)
+    x("INSERT INTO hints_sent (at, trigger, contact_id) VALUES (?,?,?)", (time.time(), trigger, contact_id))
+    log.info("hint %s contact=%s conversation=%s", trigger, contact_id, conv_id)
+    return hint
 
 
 def portrait_tick():
@@ -1235,6 +1331,8 @@ def intake(p):
     conv = p.get("conversation") or {}
     sender = p.get("sender") or {}
     text = (p.get("content") or "").strip()
+    if conv.get("id") in hintsmod.OPERATOR_CONVS:
+        return "ignored:operator_chat"  # the operator's own chat with the bot: hints go there, nothing is read
     if p.get("private") and p.get("message_type") == "outgoing" and sender.get("type") == "user":
         if re.match(r"^\s*/call\b", text):
             threading.Thread(target=call_command, args=(p,), daemon=True).start()
@@ -1248,6 +1346,11 @@ def intake(p):
                   "rater_id": sender.get("id"), "rater": sender.get("name")},
                  name=contact.get("name"), phone=contact.get("phone_number"), once=f"rate:{p.get('id')}")
             return "rate"
+        if re.match(r"^\s*/hint\b", text, re.I) and conv.get("id") and conv.get("group_type") != "group":
+            contact = ((conv.get("meta") or {}).get("sender") or {})
+            if contact.get("id"):
+                _spawn(send_hint, "ask", contact["id"], conv["id"], contact.get("name"), "", False, True)
+            return "hint"
         if text.startswith("/"):
             threading.Thread(target=operator_command, args=(text,), daemon=True).start()
             return "command"
@@ -1262,6 +1365,10 @@ def intake(p):
             "service": offer[0]["service"] if offer else None,
             "service_name": service_name(offer[0]["service"]) if offer else None, **channel_of(conv.get("inbox_id"))},
             name=contact.get("name"), phone=contact.get("phone_number"), once=f"handoff:{p.get('id')}")
+        cid = contact.get("id") or (conv.get("contact_inbox") or {}).get("contact_id")
+        if cid:
+            x("INSERT OR IGNORE INTO handoffs (conv_id, contact_id, at) VALUES (?,?,?)", (conv["id"], cid, time.time()))
+            _spawn(send_hint, "handoff", cid, conv["id"], contact.get("name"), f"Заметка продавца: {text[:300]}")
         return "lead"
     if (not p.get("private") and p.get("message_type") == "outgoing" and sender.get("type") == "agent_bot"
             and sender.get("name") == SELLER_BOT and conv.get("group_type") != "group" and conv.get("id") and text):
@@ -1537,6 +1644,51 @@ def offer_outcome(n, optout_at):
             "handoff": (conv or {}).get("status") == "open"}
 
 
+def rating_report():
+    """The buyer rating against what happened. People are grouped by the prior score (portrait.py prior: from the
+    groups alone, before any dialog with us), since the full score already counts a reply and stated facts. For each
+    group: how many got an offer, replied, became qualified, reached a manager (the seller's handoff or the label
+    lead), said «стоп». Returns the rows; prints a table and a verdict."""
+    people = q("SELECT contact_id, prior, tier FROM portraits")
+    handed = {r["contact_id"] for r in q("SELECT contact_id FROM handoffs")}
+    optouts = {r["contact_id"]: r["at"] for r in q("SELECT contact_id, at FROM optout")}
+    rows = {t: {"people": 0, "offered": 0, "replied": 0, "qualified": 0, "manager": 0, "optout": 0}
+            for t in ("HOT", "WARM", "COLD")}
+    for p in people:
+        t = portraitmod.tier_of(p["prior"]) or p["tier"]
+        r = rows[t]
+        r["people"] += 1
+        sent = q("SELECT * FROM needs WHERE contact_id=? AND status='sent' AND offer_conv_id IS NOT NULL",
+                 (p["contact_id"],))
+        outs = [offer_outcome(n, optouts.get(p["contact_id"])) for n in sent]
+        r["offered"] += bool(sent)
+        r["replied"] += any(o["replied"] for o in outs)
+        r["manager"] += p["contact_id"] in handed or any(o["lead"] for o in outs)
+        prof = load_profile(p["contact_id"])
+        r["qualified"] += bool(prof) and dialog_stages.stage(prof) == "QUALIFIED"
+    for o in q("SELECT prior FROM optout_tiers"):
+        if o["prior"] in rows:
+            rows[o["prior"]]["people"] += 1
+            rows[o["prior"]]["optout"] += 1
+    pct = lambda a, b: f"{a}/{b}" + (f" ({round(100 * a / b)}%)" if b else "")  # noqa: E731
+    print("Рейтинг до диалога (только по группам) против исходов")
+    print(f"{'группа':<10}{'людей':>6}  {'предложение':<12}{'ответил':<14}{'квалифицирован':<16}{'менеджеру':<14}стоп")
+    for t, r in rows.items():
+        n = r["people"]
+        print(f"{portraitmod.TIERS[t]:<10}{n:>6}  {pct(r['offered'], n):<12}{pct(r['replied'], n):<14}"
+              f"{pct(r['qualified'], n):<16}{pct(r['manager'], n):<14}{pct(r['optout'], n)}")
+    total = sum(r["people"] for r in rows.values())
+    rate = lambda t: (rows[t]["replied"] + rows[t]["manager"]) / rows[t]["people"] if rows[t]["people"] else None  # noqa
+    if total < 20:
+        verdict = f"мало данных для вывода: {total} человек из 20"
+    elif all(rate(t) is not None for t in rows) and rate("HOT") >= rate("WARM") >= rate("COLD"):
+        verdict = "рейтинг работает: горячие отвечают и доходят до менеджера чаще тёплых, тёплые чаще холодных"
+    else:
+        verdict = "рейтинг не разделяет исходы: веса в portrait.py rating() стоит поправить по этой таблице"
+    print("Вывод:", verdict)
+    return rows, verdict
+
+
 def backfill_events():
     """Replay the history into the orchestrator (cards in Twenty): every need, offer, first reply, handoff and
     opt-out we have, in time order. Safe to rerun: each event has its `once` key, the same the live hooks use."""
@@ -1623,6 +1775,14 @@ def report(days=1.0):
             lines.append(f"Путь {path}: отправлено {len(po)}, медиана до предложения {round(statistics.median(pl))} с, "
                          f"ответили {share('replied')}, стоп {share('optout')}, лид {share('lead')}, "
                          f"менеджеру {share('handoff')}.")
+    tiers = {r["tier"]: r["n"] for r in q("SELECT tier, COUNT(*) AS n FROM portraits GROUP BY tier")}
+    hs = {r["trigger"]: r["n"] for r in q("SELECT trigger, COUNT(*) AS n FROM hints_sent WHERE at >= ? GROUP BY trigger",
+                                         (since,))}
+    if tiers or hs:
+        lines.append("Портреты: " + (", ".join(f"{portraitmod.TIERS[t]} {tiers[t]}" for t in ("HOT", "WARM", "COLD")
+                                              if t in tiers) or "нет")
+                     + ". Подсказки оператору: " + (", ".join(f"{hintsmod.TRIGGERS[k].lower()} {v}"
+                                                             for k, v in hs.items()) or "нет") + ".")
     gf = q("SELECT codes FROM guard_fixes WHERE at >= ?", (since,))
     if gf:
         fixed = {}
@@ -1710,6 +1870,8 @@ def main():
         r = build_portrait(int(sys.argv[2]), write="--save" in sys.argv)
         print(json.dumps(r and {"portrait": r[0], "score": r[1], "tier": r[2], "why": r[3]}, ensure_ascii=False,
                          indent=2))
+    elif cmd == "rating-report":
+        rating_report()
     elif cmd == "portraits":
         for r in q("SELECT contact_id, score, tier, data, datetime(updated_at,'unixepoch') AS at FROM portraits "
                    "ORDER BY score DESC"):

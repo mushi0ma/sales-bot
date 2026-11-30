@@ -219,6 +219,88 @@ class Portrait(unittest.TestCase):
         w.x("DELETE FROM testers WHERE contact_id=91")
 
 
+class Hints(unittest.TestCase):
+    H = w.hintsmod
+
+    def test_prior_and_tiers(self):
+        sig = {"stated_role": "CHAIRMAN", "guessed_role": "OWNER", "needs": 1, "replied": True, "apartments": True}
+        self.assertEqual(w.portraitmod.prior(sig), 5 + 8, "only what the groups show: a guessed owner, one need")
+        self.assertEqual([w.portraitmod.tier_of(x) for x in (None, 0, 30, 60)], [None, "COLD", "WARM", "HOT"])
+
+    def test_draft_is_checked(self):
+        hint = self.H.normalize({"say": "Менеджер свяжется с вами в ближайшее время. Тариф стоит 999 999 тенге. "
+                                        "Подскажите, сколько квартир?", "why": "w", "avoid": "a", "next_step": "n"})
+        out, cut = self.H.checked(hint, w.dialog_check.guard, w.catalog_sums(), "", "DECIDER")
+        self.assertNotIn("ближайшее", out["say"])
+        self.assertNotIn("999 999", out["say"])
+        self.assertIn("сколько квартир", out["say"])
+        self.assertEqual(len(cut), 2)
+        text = self.H.note_text(out, "ask", 72, "горячий", cut)
+        self.assertTrue(text.startswith("💡 Подсказка оператору (оператор попросил подсказку), рейтинг 72/100"))
+        self.assertIn("Из черновика убрано проверкой", text)
+        t = self.H.Throttle(600)
+        self.assertTrue(t.ok("k", 1000))
+        self.assertFalse(t.ok("k", 1500))
+        self.assertTrue(t.ok("k", 1700))
+
+    def test_send_hint(self):
+        posted = []
+
+        def cw(method, path, body=None):
+            if method == "POST":
+                posted.append((path, body))
+            if path.endswith("/messages"):
+                return 200, {"payload": [{"id": 1, "message_type": 0, "content": "Сколько стоит голосование?"}]}
+            return 200, {"custom_attributes": {w.NEXT_ATTR: "HANDOFF: Расчёт: 25 000 тенге."}}
+
+        call = lambda system, user, schema, model=None: json.dumps(  # noqa: E731
+            {"say": "Для вашего дома 25 000 тенге за голосование. Удобно, если менеджер позвонит?",
+             "why": "спрашивал цену", "avoid": "не давить", "next_step": "договориться о звонке"})
+        old = (w.cw, w.hintsmod.OPERATOR_CONVS, w.HINT_THROTTLE, w.hintsmod.MODE)
+        w.cw, w.hintsmod.OPERATOR_CONVS, w.HINT_THROTTLE = cw, [500], w.hintsmod.Throttle()
+        w.x("INSERT OR IGNORE INTO testers (contact_id, at) VALUES (92, 0)")
+        try:
+            h = w.send_hint("handoff", 92, 77, "Гульнар", call=call)
+            self.assertIn("25 000", h["say"], "a sum from the computed next step passes the check")
+            self.assertEqual([p for p, _ in posted], ["/conversations/77/messages", "/conversations/500/messages"])
+            self.assertTrue(posted[0][1]["private"] and posted[0][1]["content"].startswith("💡"))
+            self.assertNotIn("private", posted[1][1], "the operator's own chat gets a real message")
+            self.assertTrue(posted[1][1]["content"].startswith("Продавец передал диалог менеджеру: Гульнар"))
+            self.assertIsNone(w.send_hint("handoff", 92, 77, call=call), "one hint per chat and trigger in 10 min")
+            self.assertIsNone(w.send_hint("handoff", 93, 78, call=call), "not a tester: no unasked hints")
+            self.assertIsNotNone(w.send_hint("ask", 93, 78, call=call, to_operator=False), "asked: always")
+            w.hintsmod.MODE = "off"
+            self.assertIsNone(w.send_hint("ask", 93, 79, call=call))
+        finally:
+            w.cw, w.hintsmod.OPERATOR_CONVS, w.HINT_THROTTLE, w.hintsmod.MODE = old
+            w.x("DELETE FROM testers WHERE contact_id=92")
+
+    def test_rating_report(self):
+        w.x("INSERT OR REPLACE INTO portraits (contact_id, data, score, tier, why, seen_msg, updated_at, prior) "
+            "VALUES (94, '{}', 80, 'HOT', '[]', 0, 0, 65)")
+        w.x("INSERT OR REPLACE INTO portraits (contact_id, data, score, tier, why, seen_msg, updated_at, prior) "
+            "VALUES (95, '{}', 40, 'WARM', '[]', 0, 0, 10)")
+        w.x("INSERT INTO needs (message_id, conv_id, inbox_id, contact_id, service, confidence, message_at, found_at, "
+            "status, offer_conv_id, sent_at) VALUES (9400, 50, 2, 94, 'online_voting', 0.9, 0, 0, 'sent', 940, 1)")
+        w.x("INSERT OR IGNORE INTO handoffs (conv_id, contact_id, at) VALUES (940, 94, 0)")
+        w.x("INSERT INTO optout_tiers (tier, prior, at) VALUES ('WARM', 'COLD', 0)")
+        old = w.offer_outcome
+        w.offer_outcome = lambda n, at: {"replied": True, "lead": False}
+        try:
+            rows, verdict = w.rating_report()
+        finally:
+            w.offer_outcome = old
+            w.x("DELETE FROM portraits WHERE contact_id IN (94, 95)")
+            w.x("DELETE FROM needs WHERE message_id=9400")
+            w.x("DELETE FROM handoffs WHERE conv_id=940")
+            w.x("DELETE FROM optout_tiers")
+        self.assertEqual(rows["HOT"], {"people": 1, "offered": 1, "replied": 1, "qualified": 0, "manager": 1,
+                                       "optout": 0})
+        self.assertEqual(rows["COLD"]["people"], 2, "grouped by the prior score; an opt-out counted anonymously")
+        self.assertEqual(rows["COLD"]["optout"], 1)
+        self.assertIn("мало данных", verdict)
+
+
 class Intake(unittest.TestCase):
     def payload(self, **k):
         p = {"event": "message_created", "id": 100, "content": "Лифт не работает третий день", "message_type": "incoming",
@@ -306,6 +388,22 @@ class Intake(unittest.TestCase):
                                ("lead.handoff", 7, "online_voting", "handoff:122"),
                                ("optout", 7, None, "optout:7"), ("optout", 7, None, None)],
                          "the first opt-out has the backfill's key, a later one is its own event")
+
+    def test_hint_note_and_operator_chat(self):
+        spawned = []
+        old = (w._spawn, w.hintsmod.OPERATOR_CONVS)
+        w._spawn, w.hintsmod.OPERATOR_CONVS = (lambda fn, *a: spawned.append((fn.__name__, a))), [500]
+        try:
+            p = self.payload(id=140, group_type="individual", private=True, message_type="outgoing", content="/hint",
+                             sender={"id": 4, "type": "user"})
+            p["conversation"].update(id=77, meta={"sender": {"id": 7, "name": "A"}})
+            self.assertEqual(w.intake(p), "hint")
+            p = self.payload(id=141, group_type="individual", content="Пришлите подсказки")
+            p["conversation"]["id"] = 500
+            self.assertEqual(w.intake(p), "ignored:operator_chat")
+        finally:
+            w._spawn, w.hintsmod.OPERATOR_CONVS = old
+        self.assertEqual(spawned, [("send_hint", ("ask", 7, 77, "A", "", False, True))])
 
     def test_rate_note(self):
         """An operator's /rate note goes to the analyst as review.rated; other notes and a bot's /rate do not."""
@@ -565,7 +663,7 @@ class ReplyCheck(unittest.TestCase):
             self.assertEqual(w.intake(reply), "reply")
             self.assertNotEqual(w.intake(dict(reply, private=True)), "reply", "a note is not a reply")
             self.assertEqual(w.intake(dict(reply, sender={"type": "user", "name": "М"})), "ignored:not_incoming")
-            [(fn, args)] = spawned
+            [(fn, args)] = [x for x in spawned if x[0].__name__ == "review_reply"]  # the note also spawns a hint
             issues = fn(*args)
             self.assertEqual(sorted(c for c, _ in issues), ["handoff", "price", "timeframe"], "role never given")
             self.assertIn("сумма не из каталога", notes[0][1])

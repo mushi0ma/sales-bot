@@ -211,6 +211,9 @@ services:
       AUTO_TESTERS: ${GW_AUTO_TESTERS:-true}  # test env: group members become testers (see watcher.py)
       DIALOG_EXTRACT: ${GW_DIALOG_EXTRACT:-testers}  # off | testers | all: role, house, apartments from private chats
       PORTRAIT: ${GW_PORTRAIT:-testers}  # off | testers | all: portrait and buyer rating (profiling: mentor's call)
+      HINTS: ${GW_HINTS:-testers}  # off | testers | all: hints for the operator (hints.py)
+      OPERATOR_CONVERSATIONS: ${GW_OPERATOR_CONVERSATIONS:-}  # the operator's own chats with the bot: hints go there
+      CW_PUBLIC_URL: https://${PUBLIC_DOMAIN:?}
       # A handed-off private chat nobody answers goes back to the seller (agents API key: bootstrap.py group-watcher)
       AGENTS_KEY: ${GW_AGENTS_KEY:-}
       HANDOFF_WAIT_SECONDS: ${GW_HANDOFF_WAIT_SECONDS:-300}
@@ -226,6 +229,7 @@ services:
       - ./group-watcher/samples.json:/app/samples.json:ro
       - ./group-watcher/faq.py:/app/faq.py:ro
       - ./group-watcher/portrait.py:/app/portrait.py:ro  # the resident's portrait and buyer rating, for the operator
+      - ./group-watcher/hints.py:/app/hints.py:ro  # what the operator could write now
       - ./dialog/extract.py:/app/extract.py:ro  # level 1 of the dialog core: role, house, apartments in private chats
       - ./dialog/stages.py:/app/stages.py:ro    # level 2: the stage of the sale from those facts
       - ./dialog/policy.py:/app/policy.py:ro    # level 3: the next step of the sale (salesbot_next)
