@@ -26,6 +26,11 @@ def judged(**kw):
 
 
 class Review(unittest.TestCase):
+    def setUp(self):
+        # the module's DB is shared by every test file in one `unittest discover` run (test_playbook saves reviews)
+        rv.DB.execute("DELETE FROM reviews")
+        rv.DB.execute("DELETE FROM ratings")
+
     def test_normalize(self):
         r = judged()
         self.assertEqual(r["agent"]["accuracy"], 5, "clamped to 5")
