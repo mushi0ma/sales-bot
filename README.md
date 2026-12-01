@@ -65,5 +65,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).
 
+Схемы: `docs/diagrams/` (BPMN 2.0: путь от сообщения в группе до заявки, исходящий звонок; draw.io: развёртывание в Google Cloud, поиск по базе до ответа продавца).
+
 Развёртывание и эксплуатация: [docs/SETUP.md](docs/SETUP.md). Открытые задачи: [docs/BACKLOG.md](docs/BACKLOG.md). Секреты только в Google Secret
 Manager, в репозитории их нет.
