@@ -23,6 +23,7 @@
   звонков, задачу перезвонить. Каждый вызов модели и каждый звонок виден трассой в Langfuse.
 - **ИИ-аналитик** разбирает каждый законченный диалог и звонок: оценки агента, сработавшие приёмы и возражения,
   настроение и прогноз удовлетворённости человека, итог кейса, ошибки и урок; разбор на карточке и в Chatwoot.
+  Уроки из разборов ИИ-куратор сводит в правила продавца; в промпт попадают только одобренные человеком.
 
 ## Как устроено
 
@@ -50,7 +51,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/kb/` | снимки страниц услуг eknot.me; `refresh.py` раз в неделю показывает, что изменилось на сайте |
 | `stack/tg-userbot/` | Telegram через обычный тестовый аккаунт (userbot): личка к продавцу, группы в Chatwoot групповыми диалогами (патч `chatwoot-api-group-messages`), их читает тот же group-watcher |
 | `stack/patches/` | наши патчи к vendor: звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram, эмбеддинги |
-| `stack/orchestrator/`, `stack/events/` | шина событий: очередь в сервисе-источнике, приём, роли `card` (карточка в Twenty, воронка в `funnel.py`) и `review` (ИИ-аналитик, `review.py`) |
+| `stack/orchestrator/`, `stack/events/` | шина событий: очередь в сервисе-источнике, приём, роли `card` (карточка в Twenty, воронка в `funnel.py`) `review` (ИИ-аналитик, `review.py`) и `playbook` (правила продавца из разборов с одобрением человека, `playbook.py`) |
 | `stack/platform.yml`, `stack/platform/` | Twenty, Hatchet, Langfuse и их хранилища; `setup.py`: токены, поля и стадии карточек |
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
 | `stack/bootstrap.py` | настройка Chatwoot и agents: агенты, инструменты, база знаний, вебхуки |
@@ -58,7 +59,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage и проверка восстановления из него |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
-`stack/orchestrator/test_funnel.py`, `test_review.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`
+`stack/orchestrator/test_funnel.py`, `test_review.py`, `test_playbook.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`
 (логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
 распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:

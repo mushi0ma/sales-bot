@@ -654,6 +654,15 @@ def agreement(days=30.0):
 
 # ---------------------------------------------------------------- report
 
+def playbook_effect():
+    """Layer 3 (playbook.py): the judge's scores before and after the seller's current playbook version."""
+    try:
+        import playbook
+        return playbook.effect()
+    except Exception as e:  # the report must not fail on it
+        return {"error": str(e)[:120]}
+
+
 def report(days=7.0):
     since = time.time() - days * 86400
     with LOCK:
@@ -663,7 +672,7 @@ def report(days=7.0):
     for kind, ref, score, csat, outcome, result in rows:  # the last review of each dialog counts
         latest[(kind, ref)] = (score, csat, outcome, json.loads(result))
     if not latest:
-        return {"days": days, "dialogs": 0, "operators": agreement(days)}
+        return {"days": days, "dialogs": 0, "operators": agreement(days), "playbook": playbook_effect()}
     vals = list(latest.values())
     tech = Counter()
     for *_, r in vals:
@@ -694,6 +703,7 @@ def report(days=7.0):
         "mistakes": [m for *_, r in vals for m in r["mistakes"]][-10:],
         "lessons": [r.get("lesson") for *_, r in vals if r.get("lesson")][-10:],
         "operators": agreement(days),
+        "playbook": playbook_effect(),
     }
 
 

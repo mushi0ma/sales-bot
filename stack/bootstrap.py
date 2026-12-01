@@ -767,6 +767,9 @@ def seller_knowledge_text():
     return "\n".join(parts) + "\n"
 
 
+PLAYBOOK_HEADER = "## Правила из разборов (одобрены менеджером)"  # orchestrator/playbook.py HEADER
+
+
 def step_seller():
     """The sales agent (answers residents after group-watcher's offer, and anyone who writes the WhatsApp number):
     Gemini Flash, knowledge base of e-KNOT services, fact check on Flash-Lite, handoff = e-KNOT manager. Voice and
@@ -823,6 +826,15 @@ def step_seller():
     cur = find_agent(a, SELLER_NAME)
     if cur:
         body["settings"] = merged_settings(a, cur["id"], settings)
+        # The approved rules from the reviews (orchestrator/playbook.py) live at the end of the prompt in agents,
+        # not in seller-prompt.md: keep that block when the file is pushed again.
+        st, full = a.req("GET", f"/v1/agents/{cur['id']}")
+        live = ((full or {}).get("agent") or full or {}).get("systemPrompt") or ""
+        i = live.find(PLAYBOOK_HEADER)
+        if i >= 0 and "<!-- playbook:end -->" in live[i:]:
+            body["systemPrompt"] = body["systemPrompt"].rstrip() + "\n\n" + live[i:live.index("<!-- playbook:end -->", i)
+                                                                               + len("<!-- playbook:end -->")]
+            print("  seller prompt: the approved playbook block kept")
         st, b = a.req("PATCH", f"/v1/agents/{cur['id']}", body)
     else:
         st, b = a.req("POST", "/v1/agents", body)

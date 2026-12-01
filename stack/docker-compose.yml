@@ -278,6 +278,9 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       REVIEW_IDLE_MINUTES: ${REVIEW_IDLE_MINUTES:-45}
       REVIEW_SINCE: ${REVIEW_SINCE:-1795780800}  # 2026-11-27 09:00 UTC, the analyst's start: older dialogs predate fixes
+      # layer 3 (playbook.py): the approved rules go into the seller's prompt through the agents API
+      AGENTS_URL: http://agents:3000/api
+      AGENTS_KEY: ${GW_AGENTS_KEY:-}
       DB_PATH: /data/processed.db
     volumes:
       - orchestrator_data:/data

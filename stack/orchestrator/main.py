@@ -2,6 +2,8 @@
 
     producers (group-watcher, voice, ...) --HTTP POST /events--> ingress --Hatchet event--> tasks, each a role:
       card     Twenty: the resident's card, the opportunity's stage by the funnel (funnel.py), the timeline
+      playbook analyst layer 3 (playbook.py): daily the curator turns reviews into proposed seller rules, a person
+               approves each in Twenty, approved rules go into the seller's prompt (every 10 min)
       review   the analyst (review.py): an LLM judge rates every finished call (call.ended) and, every 10 min,
                every WhatsApp DM that went quiet; scores to Langfuse, the card and a note in Chatwoot; an operator's
                /rate (review.rated) is paired with the judge's score (layer 2)
@@ -19,6 +21,7 @@ from hatchet_sdk import ConcurrencyExpression, ConcurrencyLimitStrategy, Context
 from pydantic import BaseModel, Field
 
 import cards
+import playbook
 import review
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -107,6 +110,20 @@ def review_rated(ev: Event, ctx: Context) -> dict:
     return {"rated": out}
 
 
+@hatchet.task(name="playbook-curate", on_crons=["0 22 * * *"], retries=1, execution_timeout=timedelta(minutes=5),
+              concurrency=ConcurrencyExpression(expression="'playbook'", max_runs=1,
+                                                limit_strategy=ConcurrencyLimitStrategy.CANCEL_NEWEST))
+def playbook_curate(_: EmptyModel, ctx: Context) -> dict:  # 03:00 Astana
+    return {"proposed": playbook.curate()}
+
+
+@hatchet.task(name="playbook-sync", on_crons=["*/10 * * * *"], retries=0, execution_timeout=timedelta(minutes=3),
+              concurrency=ConcurrencyExpression(expression="'playbook-sync'", max_runs=1,
+                                                limit_strategy=ConcurrencyLimitStrategy.CANCEL_NEWEST))
+def playbook_sync(_: EmptyModel, ctx: Context) -> dict:
+    return {"decided": playbook.sync()}
+
+
 class Ingress(BaseHTTPRequestHandler):
     def log_message(self, *a):  # no access log: the path is fixed, bodies carry personal data
         pass
@@ -148,8 +165,9 @@ def main():
         raise SystemExit("ORCH_TOKEN and TWENTY_API_KEY are required")
     srv = ThreadingHTTPServer(("0.0.0.0", 8080), Ingress)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("ingress on :8080, roles: card, review, rate")
-    hatchet.worker("orchestrator", slots=4, workflows=[card, review_call, review_sweep, review_rated]).start()
+    log.info("ingress on :8080, roles: card, review, rate, playbook")
+    hatchet.worker("orchestrator", slots=4, workflows=[card, review_call, review_sweep, review_rated, playbook_curate,
+                                                                playbook_sync]).start()
 
 
 if __name__ == "__main__":
