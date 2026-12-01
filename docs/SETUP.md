@@ -410,6 +410,7 @@ deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py --seller'
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 12 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_group.py'          # живая группа, 4 сценария
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T voice python3 -I - < tests/live_call.py'   # звонки, 3
+deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T voice python3 -I - < tests/call_text.py'   # звонки текстом, 15
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py eval /app/samples.json'
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py dialog-eval /app/dialog-samples.json'
 ```
@@ -433,6 +434,11 @@ inbox Telegram, как userbot, и прогон читает из Chatwoot от�
 агент не вступает в паузу посреди фразы, что после «Стоп.» прощание звучит целиком и только потом кладётся трубка,
 что на казахский агент отвечает по-казахски. Собеседник не номер телефона, поэтому заметок в Chatwoot и карточек
 нет; записи звонков `sim-…` удаляются из `voice.db` в конце.
+
+`tests/call_text.py` прогоняет сценарии обзвона Б1–Б11 (два ещё по-казахски) и входящие A14, A15 текстом: промпт
+и инструменты голосового агента, модель Flash вместо Gemini Live. Проверяет записанный итог (`save_outcome`),
+что звонок заканчивается так, как его закончит `bot.py` (`end_call` или прощание в конце реплики), и факты в
+ответах. Голос, паузы и перебивания он не видит; ничего не записывает.
 
 ## Голос: звонки помощнику e-KNOT
 
