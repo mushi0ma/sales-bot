@@ -471,6 +471,42 @@ class Intake(unittest.TestCase):
             w.cw, w.note, w._http, w.campaigns, w.quiet_for = old
         self.assertEqual(sum(1 for c in calls if c[0] == "POST"), 1, "only the first one rang")
 
+    def test_callbacks_tick(self):
+        """A callback at the named time rings once through the same checks; busy lines wait for the next minute."""
+        calls, notes = [], []
+        tester = {"id": 7, "phone_number": "+77000000000", "custom_attributes": {w.TESTER_ATTR: True}}
+        state = {"voice": {"active": 2, "max_calls": 2, "today": 0, "daily": 40}}
+        due = {"due": [{"outcome_id": 9, "call_id": 3, "peer": "77000000000", "campaign": "lead",
+                        "callback": "завтра в три", "callback_at": 1.0, "conversation_id": 77}]}
+
+        def cw(method, path, body=None):
+            calls.append((method, path, body))
+            if path == "/conversations/77":
+                return 200, {"meta": {"sender": {"id": 7}}}
+            return (200, {"payload": tester}) if method == "GET" else (201, {"call_id": "x"})
+
+        def http(method, url, body=None, headers=None, timeout=30):
+            return (200, due) if url.endswith("/callbacks") else (200, state["voice"])
+
+        old = (w.cw, w.note, w._http, w.campaigns, w.quiet_for)
+        w.cw, w.note, w._http = cw, (lambda conv, text: notes.append((conv, text))), http
+        w.campaigns = lambda: {"lead": {"title": "перезвон по заявке"}}
+        w.quiet_for = lambda now, tester: False
+        w.x("DELETE FROM callbacks_done")
+        try:
+            w.callbacks_tick()
+            self.assertEqual((calls[-1][0], notes), ("GET", []), "lines busy: nothing yet, no note")
+            state["voice"] = {"active": 0, "max_calls": 2, "today": 0, "daily": 40}
+            w.callbacks_tick()
+            w.callbacks_tick()
+        finally:
+            w.cw, w.note, w._http, w.campaigns, w.quiet_for = old
+        posts = [c for c in calls if c[0] == "POST"]
+        self.assertEqual(posts, [("POST", "/conversations/77/voice_agent_call",
+                                  {"campaign": "lead", "name": "", "key": "cb-9"})], "once")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Перезваниваю, просил перезвонить: «завтра в три»", notes[0][1])
+
 class Dialog(unittest.TestCase):
     """Level 1 of the dialog core in the seller's private chats: what the person said about themselves."""
 

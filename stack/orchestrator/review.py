@@ -466,7 +466,10 @@ def review_call(ev):
     lines = [(t.split(": ", 1) + [""])[:2] for t in transcript.split("\n") if t.strip()]
     lines = [("Помощник" if who.startswith("Помощник") else "Жилец", text) for who, text in lines]
     c = CAMPAIGNS.get(d.get("campaign") or "") or {}
-    if d.get("direction") == "out" and c:
+    if d.get("direction") == "out" and c.get("kind") == "sales":
+        kind = "Исходящий звонок голосового помощника e-KNOT по заявке человека из переписки (продажа)"
+        goal = f"{c.get('goal', '')} {c.get('ask', '')}"
+    elif d.get("direction") == "out" and c:
         kind = f"Исходящий звонок голосового помощника по поручению председателя ОСИ, повод «{c.get('title')}»"
         goal = f"{c.get('goal', '')} {c.get('ask', '')} Факты повода: {' '.join(c.get('facts', []))[:1500]}"
     else:

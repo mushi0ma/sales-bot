@@ -210,6 +210,7 @@ CREATE TABLE IF NOT EXISTS handoffs (conv_id INTEGER PRIMARY KEY, contact_id INT
 -- the rating of someone who said «стоп», without who they were (their portrait is deleted): for the rating report
 CREATE TABLE IF NOT EXISTS optout_tiers (tier TEXT, prior TEXT, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS hints_sent (at REAL NOT NULL, trigger TEXT NOT NULL, contact_id INTEGER);
+CREATE TABLE IF NOT EXISTS callbacks_done (key TEXT PRIMARY KEY, at REAL NOT NULL, status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reply_checks (message_id INTEGER PRIMARY KEY, conv_id INTEGER NOT NULL, at REAL NOT NULL,
                                          codes TEXT NOT NULL);  -- level 4: every seller reply checked, '' = clean
 """
@@ -685,31 +686,66 @@ def call_command(p):
         note(conv_id, "📞 /call работает в личном диалоге с человеком, не в группе.")
         return "refused:group"
     contact = ((conv.get("meta") or {}).get("sender") or {})
+    status, why = place_call(conv_id, contact, m.group(1), f"note-{p.get('id')}")
+    status = "refused" if status == "busy" else status
+    if status == "refused":
+        note(conv_id, f"📞 Не звоню: {why}.")
+    elif status == "placed":
+        note(conv_id, f"📞 Звоню: повод «{why}». Итог и стенограмма придут сюда заметкой после звонка.")
+    else:
+        note(conv_id, f"📞 Звонок не начался ({why}).")
+    log.info("operator /call conversation=%s campaign=%s %s: %s", conv_id, m.group(1), status, str(why)[:60])
+    return status
+
+
+def place_call(conv_id, contact, campaign, key):
+    """The voice agent rings the person of this conversation, after call_refusal's checks.
+    ('placed', campaign title) | ('refused', why) | ('busy', why: try again shortly) | ('failed', error)."""
     attrs = {}
     if contact.get("id"):
         st, c = cw("GET", f"/contacts/{contact['id']}")
         c = (c or {}).get("payload") or {} if st == 200 else {}
         attrs, contact = c.get("custom_attributes") or {}, {**contact, **{k: c[k] for k in ("phone_number", "name") if c.get(k)}}
     phone = "".join(ch for ch in (contact.get("phone_number") or "") if ch.isdigit())
-    campaign = m.group(1)
     st, voice = _http("GET", f"{VOICE_URL}/outbound?campaign={campaign or 'none'}&peer={phone}", timeout=10)
-    why = call_refusal(contact, attrs, campaign, campaigns(), datetime.now(timezone.utc),
-                       voice if st == 200 and isinstance(voice, dict) else None)
+    voice = voice if st == 200 and isinstance(voice, dict) else None
+    why = call_refusal(contact, attrs, campaign, campaigns(), datetime.now(timezone.utc), voice)
     if why:
-        note(conv_id, f"📞 Не звоню: {why}.")
-        log.info("operator /call conversation=%s refused: %s", conv_id, why[:60])
-        return "refused"
+        busy = voice is None or voice["active"] >= voice["max_calls"]
+        return ("busy" if busy else "refused"), why
     st, r = cw("POST", f"/conversations/{conv_id}/voice_agent_call",
-               {"campaign": campaign, "name": (contact.get("name") or "")[:60], "key": f"note-{p.get('id')}"})
-    title = campaigns()[campaign].get("title", campaign)
+               {"campaign": campaign, "name": (contact.get("name") or "")[:60], "key": key})
     if st in (200, 201):
-        note(conv_id, f"📞 Звоню: повод «{title}». Итог и стенограмма придут сюда заметкой после звонка.")
-        log.info("operator /call conversation=%s campaign=%s placed", conv_id, campaign)
-        return "placed"
+        return "placed", campaigns()[campaign].get("title", campaign)
     err = r.get("error", "") if isinstance(r, dict) else r
-    note(conv_id, f"📞 Звонок не начался (HTTP {st}: {str(err or '')[:120]}).")
-    log.warning("operator /call conversation=%s HTTP %s", conv_id, st)
-    return "failed"
+    return "failed", f"HTTP {st}: {str(err or '')[:120]}"
+
+
+def callbacks_tick():
+    """Callbacks at the time a person named on a call (voice /callbacks, lead.py): placed through place_call, so the
+    same checks hold (tester, «стоп», hours, lines, daily cap). Busy lines: the next minute, within voice's window.
+    Each callback once; what happened is a note in the person's conversation."""
+    st, b = _http("GET", f"{VOICE_URL}/callbacks", timeout=10)
+    if st != 200 or not isinstance(b, dict):
+        return
+    for c in b.get("due") or []:
+        key = f"cb-{c['outcome_id']}"
+        conv_id = c.get("conversation_id")
+        if q("SELECT 1 FROM callbacks_done WHERE key=?", (key,)):
+            continue
+        status, why = "refused", "нет диалога в Chatwoot"
+        if conv_id:
+            st, conv = cw("GET", f"/conversations/{conv_id}")
+            contact = (((conv or {}).get("meta") or {}).get("sender") or {}) if st == 200 else {}
+            status, why = place_call(conv_id, contact, c["campaign"], key)
+        if status == "busy":
+            continue
+        x("INSERT OR IGNORE INTO callbacks_done (key, at, status) VALUES (?,?,?)", (key, time.time(), status))
+        asked = f"просил перезвонить: «{c.get('callback') or 'время'}»"
+        if conv_id:
+            note(conv_id, f"📞 Перезваниваю, {asked}. Итог придёт заметкой после звонка." if status == "placed"
+                 else f"📞 Перезвон не сделан ({asked}): {why}. Позвоните сами или `/call {c['campaign']}`.")
+        log.info("callback %s conversation=%s %s: %s", key, conv_id, status, str(why)[:60])
 
 
 # ---------------------------------------------------------------- webhook intake
@@ -1530,10 +1566,16 @@ def prune(now=None):
 
 
 def loop():
-    last_prune = last_portrait = 0
+    last_prune = last_portrait = last_callbacks = 0
     while True:
         time.sleep(BATCH_SECONDS)
         try:
+            if time.time() - last_callbacks > 60:
+                last_callbacks = time.time()
+                try:
+                    callbacks_tick()
+                except Exception as e:  # voice down: the next minute
+                    log.warning("callbacks: %s", str(e)[:160])
             if time.time() - last_portrait > portraitmod.EVERY:
                 last_portrait = time.time()
                 portrait_tick()
