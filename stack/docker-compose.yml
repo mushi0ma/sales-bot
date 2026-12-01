@@ -127,6 +127,11 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
+      # stack/patches/agents-attribute-value-max.patch: salesbot_kb (knowledge passages) is longer than 400 chars;
+      # Chatwoot itself keeps at most 1500 per value
+      ATTRIBUTE_VALUE_MAX: "1500"
+      # stack/patches/agents-source-attributes.patch: the fact check counts these (our own) attributes as sources
+      GROUNDING_ATTRIBUTE_SOURCES: salesbot_kb,salesbot_kb_more,salesbot_next
       PUBLIC_URL: http://localhost:3100
       CDN_URL: http://localhost:3100
       CORS_ORIGIN: http://localhost:3100

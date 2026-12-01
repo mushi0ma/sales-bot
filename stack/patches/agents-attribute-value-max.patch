@@ -1,0 +1,18 @@
+diff --git a/src/modules/chatwoot/attributes.ts b/src/modules/chatwoot/attributes.ts
+index fd8da1c..e8e917c 100644
+--- a/src/modules/chatwoot/attributes.ts
++++ b/src/modules/chatwoot/attributes.ts
+@@ -101,7 +101,12 @@ function plainBag(v: unknown): Record<string, unknown> {
+ // note, a joined multi-select), so it gets its own cap instead of the prompt's VALUE_MAX — and a
+ // truncated one ALWAYS ends in the ellipsis, otherwise partial data would read to the agent as
+ // complete ("Rua X, 12" for "Rua X, 1234").
+-export const ATTRIBUTE_VALUE_MAX = 400;
++// salesbot: ATTRIBUTE_VALUE_MAX in the environment raises it (the knowledge passages group-watcher finds
++// for the person's last message, salesbot_kb, are longer than an address). Our own values, not a customer's.
++export const ATTRIBUTE_VALUE_MAX =
++  Number.parseInt(process.env.ATTRIBUTE_VALUE_MAX ?? "", 10) > 0
++    ? Number.parseInt(process.env.ATTRIBUTE_VALUE_MAX ?? "", 10)
++    : 400;
+ 
+ function boundValue(v: string): string {
+   const clean = sanitizePromptValue(

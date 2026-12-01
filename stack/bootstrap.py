@@ -799,7 +799,10 @@ def step_seller():
         # salesbot_optout: the person wrote «стоп»; the seller still answers when they write first (prompt rule 9).
         # salesbot_profile: role, house, apartments the person already gave (group-watcher, dialog/extract.py).
         # salesbot_next: the next step of the sale chosen in code from those facts (dialog/policy.py, prompt rule 11).
-        "attributeContext": {"conversation": ["salesbot_offer", "salesbot_next"], "contact": ["salesbot_optout", "salesbot_profile"],
+        # salesbot_kb: the knowledge passages group-watcher found for the person's last message (prompt rule 1): the
+        # seller answers from them without its own search step, about 3 s faster (agents ATTRIBUTE_VALUE_MAX patch).
+        "attributeContext": {"conversation": ["salesbot_offer", "salesbot_next", "salesbot_kb",
+                                              "salesbot_kb_more"], "contact": ["salesbot_optout", "salesbot_profile"],
                              "task": []},
         # Level 4 before delivery: agents asks group-watcher (dialog/check.py guard()) about every reply; a broken rule
         # comes back with the part cut out, never a block. Down or slow (15 s) = the reply goes out unchecked (pass).

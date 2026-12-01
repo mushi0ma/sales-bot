@@ -1,0 +1,97 @@
+diff --git a/src/graph/prepare.ts b/src/graph/prepare.ts
+--- a/src/graph/prepare.ts
++++ b/src/graph/prepare.ts
+@@ -300,6 +300,8 @@
+   // The factual-grounding reviewer, resolved as an override of the guardrails chat model
+   // (`resolveGroundingReviewer`), key included; null while the check is off.
+   groundingReviewer: GroundingReviewerModel | null;
++  // salesbot: the conversation attributes named in GROUNDING_ATTRIBUTE_SOURCES, with a value.
++  groundingAttributeSources: { key: string; value: string }[];
+   transferWithSummary: boolean;
+   nativeToolsAllow?: string[];
+   httpToolDefs: LoadedHttpToolDef[];
+@@ -1008,6 +1010,23 @@
+             sel.nativeToolsAllow.includes("set_custom_attribute"),
+         )
+       : null;
++  // salesbot: conversation attributes the deployment writes from its own sources (GROUNDING_ATTRIBUTE_SOURCES,
++  // comma-separated keys) count as sources for the factual-grounding check, so a reply resting on them is
++  // not taken for an unsupported one. Never a customer-writable key.
++  const ownAttributes = (conv?.customAttributes ?? {}) as Record<
++    string,
++    unknown
++  >;
++  const groundingAttributeSources = (
++    process.env.GROUNDING_ATTRIBUTE_SOURCES ?? ""
++  )
++    .split(",")
++    .map((k) => k.trim())
++    .filter(Boolean)
++    .flatMap((key) => {
++      const v = ownAttributes[key];
++      return typeof v === "string" && v.trim() ? [{ key, value: v }] : [];
++    });
+   // The current values of the contact fields the operator selected, from the same mirrored row,
+   // appended like the attribute block and for the same reasons.
+   const contactFieldsSection = conv
+@@ -1119,6 +1138,7 @@
+     guardrailsExternalSecret,
+     guardrailsExternalSecretMissing,
+     groundingReviewer,
++    groundingAttributeSources,
+     transferWithSummary: agent.transferWithSummary,
+     nativeToolsAllow: sel.nativeToolsAllow,
+     httpToolDefs: sel.httpToolDefs,
+diff --git a/src/graph/runtime.ts b/src/graph/runtime.ts
+--- a/src/graph/runtime.ts
++++ b/src/graph/runtime.ts
+@@ -1204,6 +1204,7 @@
+     signal: params.signal,
+     persistUsage: params.deps?.persistUsage,
+     langfuseCfg: loaded.langfuseCfg,
++    attributeSources: loaded.groundingAttributeSources,
+   });
+   const graph = await buildModelAndGraph(loaded, tools, {
+     // A completed transfer answers the turn (or silences it) and the model's text is dropped,
+diff --git a/src/modules/guardrails/grounding-gate.ts b/src/modules/guardrails/grounding-gate.ts
+--- a/src/modules/guardrails/grounding-gate.ts
++++ b/src/modules/guardrails/grounding-gate.ts
+@@ -28,6 +28,7 @@
+   FACTUAL_GROUNDING_KEY,
+   GROUNDING_SOURCES_MAX,
+   type GroundingClaim,
++  type GroundingToolCall,
+   groundingConversation,
+   groundingSourced,
+   groundingToolCalls,
+@@ -61,6 +62,9 @@
+   signal?: AbortSignal;
+   persistUsage?: UsagePersist;
+   langfuseCfg: LangfuseConfig | null;
++  // salesbot: conversation attributes the deployment fills from its own sources (the knowledge passages
++  // found for the customer's last message), shown to the reviewer as sources like a search result.
++  attributeSources?: readonly { key: string; value: string }[];
+ }
+ 
+ export interface GroundingGate {
+@@ -210,7 +214,19 @@
+       fg.sourceTools,
+       fg.contextMessages,
+     );
+-    const calls = [...earlier, ...groundingToolCalls(turn, fg.sourceTools)];
++    const fromAttributes: GroundingToolCall[] = (p.attributeSources ?? []).map(
++      (a) => ({
++        name: "conversation_attribute",
++        args: { key: a.key },
++        result: a.value,
++        source: true,
++      }),
++    );
++    const calls = [
++      ...earlier,
++      ...fromAttributes,
++      ...groundingToolCalls(turn, fg.sourceTools),
++    ];
+     // Reviewed with or without a source: a reply that states an in-scope fact having consulted
+     // nothing is the case that costs most when it goes out unchecked. With none, the reviewer is told
+     // so and judges every in-scope fact as unsupported.

@@ -121,6 +121,12 @@ CW_PUBLIC = E("CW_PUBLIC_URL", "").rstrip("/")  # links in the operator's hints
 # profile we stamp this conversation attribute (a time, no personal data) and the seller sees the facts this turn.
 PROFILE_STAMP_ATTR = "salesbot_profile_at"
 NEXT_ATTR = "salesbot_next"  # level 3: the next step of the sale for the seller (dialog/policy.py)
+# The knowledge passages for the person's last message, found while the seller's window is still open: the seller
+# answers from them without its own search step (prompt rule 1). KB_PREFETCH=off turns it off.
+KB_ATTRS = ("salesbot_kb", "salesbot_kb_more")  # Chatwoot keeps at most 1500 characters per attribute value
+KB_PREFETCH = E("KB_PREFETCH", "on") != "off"
+SELLER_KB_NAME = E("SELLER_KB_NAME", "Услуги e-KNOT (eknot.me)")
+KB_HITS, KB_PART = 4, 1450
 # After the seller's handoff_to_human the conversation is `open` and the seller is silent until a person hands it
 # back. If the person writes again and nobody but the seller has answered them for this long, the conversation goes
 # back to the seller (agents API: return + reengage, so the waiting message is answered; seller-prompt.md rule 10).
@@ -941,6 +947,8 @@ def process_dialog(conv_id, info, call=None):
     new = dialogx.new_person_turns(turns, since)
     if not new:
         return []
+    if KB_PREFETCH and AGENTS_KEY:
+        _spawn(prefetch_kb, conv_id, kb_query(turns, new))  # in parallel with the facts: both before the window ends
     known, profile, changed = load_profile(contact_id), {}, []
     if dialogx.worth_asking(turns, since):
         profile, changed = dialogx.extract(turns, since, known, call or llm_json)
@@ -1049,6 +1057,72 @@ def guardrail(req):
 
 
 _next_written = {}  # conv_id -> the salesbot_next value this process last wrote
+
+
+_kb_base = {}
+
+
+def kb_query(turns, new):
+    """What to search for: the person's new messages; a short one («80», «да») with the question it answers."""
+    q = " ".join(t["text"] for t in new)[-600:]
+    if len(q) < 25:
+        q = (dialogx.asked_before(turns, new[0]["id"])[-300:] + " " + q).strip()
+    return q
+
+
+def kb_passages(hits, query):
+    """agents search hits -> the values of KB_ATTRS: the query, then whole passages, best first, packed into
+    len(KB_ATTRS) values of at most KB_PART characters (a passage that fits nowhere is left out, never cut)."""
+    head, values, seen, n = f"По реплике «{query[:120]}»:", [], set(), 0
+    values = [head]
+    for h in hits:
+        text = re.sub(r"\s+", " ", h.get("content") or "").strip()[:KB_PART - 60]
+        if not text or text in seen or n >= KB_HITS:
+            continue
+        seen.add(text)
+        part = f"[{n + 1}] {(h.get('documentTitle') or '')[:50]}: {text}"
+        if len(values[-1]) + 1 + len(part) <= KB_PART:
+            values[-1] += " " + part
+        elif len(values) < len(KB_ATTRS):
+            values.append("(продолжение) " + part)
+        else:
+            continue
+        n += 1
+    if n == 0:
+        values = [f"{head} в базе знаний ничего не найдено"]
+    return values + [""] * (len(KB_ATTRS) - len(values))
+
+
+def seller_kb_id():
+    if "id" not in _kb_base:
+        st, b = _http("GET", AGENTS_URL + "/v1/knowledge/bases", None,
+                      {"Authorization": f"Bearer {AGENTS_KEY}", "Accept": "application/json"}, timeout=10)
+        rows = next((v for v in b.values() if isinstance(v, list)), []) if isinstance(b, dict) else (b or [])
+        found = next((str(r["id"]) for r in rows if isinstance(r, dict) and r.get("name") == SELLER_KB_NAME), None)
+        if st != 200 or not found:
+            raise RuntimeError(f"knowledge base {SELLER_KB_NAME!r}: HTTP {st}")
+        _kb_base["id"] = found
+    return _kb_base["id"]
+
+
+def prefetch_kb(conv_id, query):
+    """Search the seller's knowledge base for the person's last message and put the passages in KB_ATTR. Any failure
+    leaves the seller to search by itself, as before."""
+    t = time.time()
+    try:
+        st, b = _http("POST", AGENTS_URL + "/v1/knowledge/search",
+                      {"query": query, "knowledgeBaseIds": [seller_kb_id()], "limit": KB_HITS + 2},
+                      {"Authorization": f"Bearer {AGENTS_KEY}", "Accept": "application/json"}, timeout=5)
+        if st != 200 or not isinstance(b, dict):
+            raise RuntimeError(f"search HTTP {st}")
+        values = kb_passages(b.get("hits") or [], query)
+        st, r = cw("POST", f"/conversations/{conv_id}/custom_attributes",
+                   {"custom_attributes": dict(zip(KB_ATTRS, values)), "merge": True})
+        log.info("kb conversation=%s %s hits, %s chars in %.2f s, attribute HTTP %s%s", conv_id,
+                 len(b.get("hits") or []), sum(map(len, values)), time.time() - t, st,
+                 "" if st < 300 else f" {str(r)[:120]}")
+    except Exception as e:
+        log.warning("kb conversation=%s: %s", conv_id, str(e)[:160])
 
 
 def write_next(conv_id, profile, stamp=False):

@@ -510,6 +510,23 @@ class Intake(unittest.TestCase):
 class Dialog(unittest.TestCase):
     """Level 1 of the dialog core in the seller's private chats: what the person said about themselves."""
 
+    def test_kb_prefetch(self):
+        """The search query and the passages the seller reads from salesbot_kb."""
+        turns = [{"id": 1, "who": "assistant", "text": "Сколько квартир в вашем доме?"},
+                 {"id": 2, "who": "person", "text": "80"}]
+        self.assertEqual(w.kb_query(turns, turns[1:]), "сколько квартир в вашем доме? 80", "a short answer + question")
+        long = [{"id": 3, "who": "person", "text": "Здравствуйте, сколько стоит онлайн-голосование для ОСИ?"}]
+        self.assertEqual(w.kb_query(turns + long, long), long[0]["text"])
+        hits = [{"documentTitle": "Голосование", "content": "Lite 12 000\n тенге"},
+                {"documentTitle": "Голосование", "content": "Lite 12 000 тенге"},
+                {"documentTitle": "Каталог", "content": "x" * 3000}]
+        v = w.kb_passages(hits, "цена?")
+        self.assertEqual(v[0], "По реплике «цена?»: [1] Голосование: Lite 12 000 тенге", "one line, no duplicate")
+        self.assertTrue(v[1].startswith("(продолжение) [2] Каталог: xxx"), "the next passage in the second value")
+        self.assertTrue(all(len(x) <= 1450 for x in v), "Chatwoot keeps 1500 characters per value")
+        self.assertEqual(len(w.kb_passages(hits * 3, "q")), 2)
+        self.assertEqual(w.kb_passages([], "цена?"), ["По реплике «цена?»: в базе знаний ничего не найдено", ""])
+
     def test_extract_keep_show_forget(self):
         msgs = [{"id": 1, "message_type": 1, "content": "Вы председатель ОСИ?"},
                 {"id": 2, "message_type": 0, "content": "Да, дом на Абая 10, 120 квартир"}]
