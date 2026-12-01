@@ -1,2 +1,2 @@
-telethon==1.45.0
+kurigram==2.2.27
 aiohttp==3.12.15

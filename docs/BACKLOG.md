@@ -22,7 +22,8 @@
 ## Каналы
 
 - Путь B (WhatsApp Cloud API): приложение Meta, тестовый номер, шаблоны ru/kk, inbox `whatsapp_cloud`.
-- Telegram: Telethon архивирован, перейти на Kurigram (сессию войти заново).
+- Telegram на Kurigram с 01.12: живая проверка лички, группы и вложений на тестовом аккаунте; после 08.12 удалить
+  `/data/userbot.session` (вход Telethon, хранится для отката) и образ `salesbot/tg-userbot:telethon-rollback`.
 
 ## Эксплуатация
 

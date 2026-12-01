@@ -34,7 +34,7 @@ put group-watcher.tgz snapshot group-watcher /data
 put voice.tgz snapshot voice /data
 put tickets.tgz snapshot tickets /data
 put orchestrator.tgz snapshot orchestrator /data
-put tg-userbot.tgz snapshot tg-userbot /data --skip userbot.session
+put tg-userbot.tgz snapshot tg-userbot /data --skip userbot.session --skip kurigram.session
 put chatwoot-storage.tgz docker compose exec -T cw-rails tar -C /app/storage -czf - .
 put twenty-storage.tgz docker compose exec -T twenty tar -C /app/packages/twenty-server/.local-storage -czf - .
 

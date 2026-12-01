@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Telegram userbot <-> Chatwoot bridge (docs/SETUP.md, «Telegram»). TEST DATA ONLY.
 
-A real Telegram account (MTProto, Telethon), not a bot: residents see a person with a username.
+A real Telegram account (MTProto, Kurigram: the maintained Pyrogram fork; Telethon was archived in February 2026),
+not a bot: residents see a person with a username.
 
   private chats  -> Chatwoot API inbox (public client API: contact "tg:<user_id>", conversation, incoming message,
                     photos/voice/documents as attachments). Chatwoot's outgoing messages (bot or operator) come back
@@ -28,7 +29,8 @@ stays private until the owner allows it. `/salesbot deny` in a private chat wins
 is never bridged. In a group only what is written after it was allowed reaches Chatwoot. Logs carry ids and lengths,
 never message text.
 
-    python3 -I userbot.py login     # once, interactive: phone, code, 2FA password -> /data/userbot.session
+    python3 -I userbot.py login     # once, interactive: phone, code, 2FA password -> /data/kurigram.session
+    python3 -I userbot.py migrate   # once, instead of login: carry the Telethon login (/data/userbot.session) over
     python3 -I userbot.py run       # the service (default)
 
 Env: TG_API_ID, TG_API_HASH (my.telegram.org), CW_URL, CW_ACCOUNT_ID, CW_INBOX_IDENTIFIER (API inbox),
@@ -42,7 +44,10 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 DATA = os.environ.get("DATA_DIR", "/data")
-SESSION = os.path.join(DATA, "userbot")  # Telethon appends .session
+SESSION_NAME = "kurigram"  # Kurigram keeps the login in /data/kurigram.session
+SESSION = os.path.join(DATA, SESSION_NAME + ".session")
+TELETHON_SESSION = os.path.join(DATA, "userbot.session")  # the old login, kept for a rollback until removed by hand
+MIGRATING = -1  # user_id in kurigram.session while migrate runs: Kurigram starts without a prompt, run() refuses it
 DB = os.path.join(DATA, "userbot.db")
 API_ID = int(os.environ.get("TG_API_ID") or 0)
 API_HASH = os.environ.get("TG_API_HASH", "")
@@ -63,7 +68,7 @@ CMD = "/salesbot"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S")
 log = logging.getLogger("tg-userbot")
-logging.getLogger("telethon").setLevel(logging.WARNING)
+logging.getLogger("pyrogram").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
@@ -246,6 +251,63 @@ def display_name(u):
     return name or getattr(u, "title", "") or ""
 
 
+def iso(dt):
+    """A message date as stored: UTC. Kurigram gives naive local datetimes (datetime.fromtimestamp)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(dt.timestamp()))
+
+
+def raw_text(msg):
+    """The message's plain text: the text, or the caption of a photo or file."""
+    return str(msg.text or msg.caption or "")
+
+
+MEDIA_KINDS = (("voice", ".ogg", "audio/ogg"), ("video_note", ".mp4", "video/mp4"), ("photo", ".jpg", "image/jpeg"),
+               ("audio", "", "audio/mpeg"), ("video", ".mp4", "video/mp4"), ("animation", ".mp4", "video/mp4"),
+               ("document", "", "application/octet-stream"))
+
+
+def media_of_message(msg):
+    """(kind, file object, file name, mime) of what Chatwoot can take as an attachment, or None (text, a link
+    preview, a sticker, a poll, a location)."""
+    for kind, ext, mime in MEDIA_KINDS:
+        f = getattr(msg, kind, None)
+        if f is not None:
+            mime = getattr(f, "mime_type", None) or mime
+            return kind, f, getattr(f, "file_name", None) or f"{kind}{ext}", mime
+    return None
+
+
+def send_method(file_type, name):
+    """Which Kurigram send_* carries a Chatwoot attachment: an .ogg/.oga audio is a voice note, as before."""
+    if file_type == "audio" and name.endswith((".ogg", ".oga")):
+        return "send_voice"
+    return {"image": "send_photo", "video": "send_video", "audio": "send_audio"}.get(file_type, "send_document")
+
+
+def peer_type(peer_id):
+    """The Kurigram peer type of a Telethon entity id (marked: a user > 0, a basic group -id, a channel -100…)."""
+    if peer_id > 0:
+        return "user"
+    return "group" if peer_id >= -999999999999 else "supergroup"
+
+
+def session_user(path=None):
+    """The account id in Kurigram's session file (set at login or by migrate), or None: no login there."""
+    path = path or SESSION
+    if not os.path.isfile(path):
+        return None
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as c:
+            r = c.execute("SELECT auth_key, user_id FROM sessions").fetchone()
+    except sqlite3.Error:
+        return None
+    return r[1] if r and r[0] and r[1] and r[1] > 0 else None  # MIGRATING: a migrate that did not finish
+
+
+def session_ready(path=None):
+    return session_user(path) is not None
+
+
 # ---------- Chatwoot ----------
 
 class Chatwoot:
@@ -319,7 +381,7 @@ class Chatwoot:
         """A message of an allowed group into its group conversation, from the author's contact, the conversation
         labelled for group-watcher (the owner's `/salesbot allow` was the decision). Returns
         (Chatwoot message id, conversation display id)."""
-        reply_to = cw_msg_of(chat_id, msg.reply_to_msg_id) if msg.reply_to_msg_id else None
+        reply_to = cw_msg_of(chat_id, msg.reply_to_message_id) if msg.reply_to_message_id else None
         body = {"group": {"identifier": f"tg:{chat_id}", "name": title or f"tg {chat_id}"},
                 "sender": {"identifier": f"tg:{sender.id}", "name": display_name(sender) or f"tg {sender.id}"},
                 "content": text, "source_id": f"tg:{chat_id}:{msg.id}", "in_reply_to": reply_to,
@@ -371,23 +433,18 @@ def typing_seconds(text):
 
 async def run():
     from aiohttp import ClientSession, ClientTimeout, web
-    from telethon import TelegramClient, events, errors
-    from telethon.tl.types import User
+    from pyrogram import Client, enums, errors, filters, idle, types
 
     if not (API_ID and API_HASH and INBOX and WEBHOOK_SECRET and CW_ACCOUNT):
         sys.exit("TG_API_ID, TG_API_HASH, CW_ACCOUNT_ID, CW_INBOX_IDENTIFIER and CW_WEBHOOK_SECRET are required "
                  "(bootstrap.py tg-userbot writes the Chatwoot ones)")
+    if not session_ready():
+        sys.exit("not logged in: run `userbot.py migrate` (the Telethon login) or `userbot.py login` once (SETUP.md)")
     init_db()
-    client = TelegramClient(SESSION, API_ID, API_HASH)
-    await client.connect()
-    if not await client.is_user_authorized():
-        sys.exit("not logged in: run `userbot.py login` once (see SETUP.md)")
-    me = await client.get_me()
     global ME_ID
-    ME_ID = me.id
-    log.info("account id=%s username=%s; phone mirror %s; groups to Chatwoot %s", me.id,
-             "@" + me.username if me.username else "-", "on" if OPERATOR_TOKEN else "off (no CW_OPERATOR_TOKEN)",
-             "on" if OPERATOR_TOKEN and INBOX_ID else "off (no CW_OPERATOR_TOKEN or CW_INBOX_ID)")
+    ME_ID = session_user()  # before start(): updates are dispatched as soon as it connects
+    client = Client(SESSION_NAME, api_id=API_ID, api_hash=API_HASH, workdir=DATA)
+    PRIVATE = (enums.ChatType.PRIVATE, enums.ChatType.BOT)
     http = ClientSession(timeout=ClientTimeout(total=60))
     cw = Chatwoot(http)
     pacer = Pacer()
@@ -396,28 +453,28 @@ async def run():
     group_lock = asyncio.Lock()  # one group message at a time into Chatwoot (a new group opens one conversation)
 
     async def media_of(msg):
-        if msg.media is None or msg.file is None:
+        found = media_of_message(msg)
+        if found is None:
             return None
-        if (msg.file.size or 0) > MEDIA_MAX:
-            log.warning("media of msg %s too large (%s bytes); text only", msg.id, msg.file.size)
+        kind, f, name, mime = found
+        if (getattr(f, "file_size", 0) or 0) > MEDIA_MAX:
+            log.warning("media of msg %s too large (%s bytes); text only", msg.id, f.file_size)
             return None
-        data = await msg.download_media(file=bytes)
-        if not data:
-            return None
-        kind = "voice" if msg.voice else "video_note" if msg.video_note else "photo" if msg.photo else "file"
-        name = msg.file.name or f"{kind}{msg.file.ext or ''}"
-        return data, name, msg.file.mime_type or "application/octet-stream"
+        data = await client.download_media(msg, in_memory=True)
+        data = data.getvalue() if data is not None else b""
+        return (data, name, mime) if data else None
 
-    async def resolve(user_id):
-        """Input entity for a user; members of allowed groups are cached from the participant lists."""
+    async def known(user_id):
+        """Kurigram resolves a user it has seen; members of allowed groups are cached from the member lists."""
         try:
-            return await client.get_input_entity(user_id)
-        except ValueError:
+            await client.resolve_peer(user_id)
+        except (KeyError, ValueError, errors.BadRequest):
             with db() as c:
                 groups = [r[0] for r in c.execute("SELECT chat_id FROM allowed_chats WHERE kind='group'")]
             for g in groups:
-                await client.get_participants(g)
-            return await client.get_input_entity(user_id)
+                async for _ in client.get_chat_members(g):
+                    pass
+            await client.resolve_peer(user_id)
 
     async def classify(user_id):
         """A member of an allowed group writes to us, or we are to write to them: is their private chat new (a
@@ -425,11 +482,10 @@ async def run():
         of Telegram once per person; on an error nothing is stored and the chat stays closed for now."""
         if user_id == ME_ID or private_rule(user_id) or allowed(user_id) or not seen_in_allowed_group(user_id):
             return
-        first = first_group_message_at(user_id)
+        first = datetime.strptime(first_group_message_at(user_id), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         try:
-            older = await client.get_messages(await resolve(user_id), limit=1,
-                                              offset_date=datetime.strptime(first, "%Y-%m-%dT%H:%M:%SZ")
-                                              .replace(tzinfo=timezone.utc))
+            await known(user_id)
+            older = [m async for m in client.get_chat_history(user_id, limit=1, offset_date=first)]
         except Exception as e:
             log.warning("classify user=%s failed: %s", user_id, type(e).__name__)
             return
@@ -437,39 +493,54 @@ async def run():
         set_private_rule(user_id, rule)
         log.info("private chat with group member %s: %s", user_id, rule)
 
-    @client.on(events.NewMessage(outgoing=True, pattern=rf"^{CMD}\b"))
-    async def command(ev):
-        arg = (ev.raw_text.split() + ["", ""])[1].lower()
-        chat = await ev.get_chat()
-        kind = "private" if ev.is_private else "group"
+    async def typing(chat_id, seconds):
+        """"typing…" for as long as a person would type; Telegram shows one action for about 5 s."""
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                await client.send_chat_action(chat_id, enums.ChatAction.TYPING)
+            except errors.RPCError as e:  # the text still goes out
+                log.info("typing in chat %s: %s", chat_id, type(e).__name__)
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(4.5, left))
+
+    @client.on_message(filters.outgoing & filters.regex(rf"^{CMD}\b"), group=0)
+    async def command(_, msg):
+        arg = (raw_text(msg).split() + ["", ""])[1].lower()
+        private = msg.chat.type in PRIVATE
+        kind = "private" if private else "group"
         if arg == "allow":
-            allow(ev.chat_id, kind, display_name(chat))
+            allow(msg.chat.id, kind, display_name(msg.chat))
         elif arg == "deny":
-            deny(ev.chat_id, ev.is_private)
-        state = "allowed" if (private_allowed(ev.chat_id) if ev.is_private else allowed(ev.chat_id)) else "not allowed"
-        log.info("command %s chat=%s kind=%s -> %s", arg or "?", ev.chat_id, kind, state)
-        await ev.delete()
+            deny(msg.chat.id, private)
+        state = "allowed" if (private_allowed(msg.chat.id) if private else allowed(msg.chat.id)) else "not allowed"
+        log.info("command %s chat=%s kind=%s -> %s", arg or "?", msg.chat.id, kind, state)
+        await msg.delete()
         if arg == "status":
-            note = await client.send_message("me", f"salesbot: chat {ev.chat_id} ({kind}) is {state}")
+            note = await client.send_message("me", f"salesbot: chat {msg.chat.id} ({kind}) is {state}")
             log.info("status sent to Saved Messages (msg %s)", note.id)
 
-    @client.on(events.NewMessage())
-    async def message(ev):
-        if ev.out and (ev.raw_text or "").startswith(CMD) or ev.chat_id == me.id:  # Saved Messages: never
+    @client.on_message(group=1)
+    async def message(_, msg):
+        chat_id = msg.chat.id
+        text = raw_text(msg)
+        if msg.outgoing and text.startswith(CMD) or chat_id == ME_ID or msg.service:  # Saved Messages: never
             return
-        if ev.is_private and not ev.out:
-            await classify(ev.chat_id)
-        if not (private_allowed(ev.chat_id) if ev.is_private else allowed(ev.chat_id)):
+        private = msg.chat.type in PRIVATE
+        if private and not msg.outgoing:
+            await classify(chat_id)
+        if not (private_allowed(chat_id) if private else allowed(chat_id)):
             return
-        text = ev.raw_text or ""
-        if ev.is_private:
-            if ev.out:
-                await mirror(ev, text)
+        if private:
+            if msg.outgoing:
+                await mirror(msg, text)
                 return
-            sender = await ev.get_sender()
-            if getattr(sender, "bot", False):
+            sender = msg.from_user
+            if sender is None or sender.is_bot:
                 return
-            media = await media_of(ev.message)
+            media = await media_of(msg)
             if not (text or media):
                 return
             try:
@@ -479,21 +550,21 @@ async def run():
             except Exception as e:
                 log.error("private in: user=%s failed: %s", sender.id, e)
             return
-        sender = await ev.get_sender()
-        title = display_name(await ev.get_chat())
-        stored = store_group(ev.chat_id, title, ev.message, sender)
-        log.info("group %s: chat=%s sender=%s len=%d", "out" if ev.out else "in", ev.chat_id,
+        sender = msg.from_user or msg.sender_chat
+        title = display_name(msg.chat)
+        stored = store_group(chat_id, title, msg, sender)
+        log.info("group %s: chat=%s sender=%s len=%d", "out" if msg.outgoing else "in", chat_id,
                  getattr(sender, "id", None), len(text))
-        if stored and not ev.out:
-            await to_chatwoot(ev.chat_id, title, ev.message, sender)
+        if stored and not msg.outgoing:
+            await to_chatwoot(chat_id, title, msg, msg.from_user)
 
     async def to_chatwoot(chat_id, title, msg, sender):
         """Our own messages are already in Chatwoot (they came from it) or are the owner's from the phone; media
-        without a caption, bots and channels posting as the group carry nothing group-watcher reads."""
-        text = msg.raw_text or ""
-        if not (OPERATOR_TOKEN and INBOX_ID) or not text or not isinstance(sender, User) or sender.bot:
+        without a caption, bots and channels posting as the group (no from_user) carry nothing group-watcher reads."""
+        text = raw_text(msg)
+        if not (OPERATOR_TOKEN and INBOX_ID) or not text or sender is None or sender.is_bot:
             return False
-        if msg.date.strftime("%Y-%m-%dT%H:%M:%SZ") < bridge_since(chat_id):
+        if iso(msg.date) < bridge_since(chat_id):
             return False
         async with group_lock:
             try:
@@ -510,8 +581,8 @@ async def run():
                 "INSERT OR IGNORE INTO group_messages (chat_id, msg_id, chat_title, sender_id, sender_name, "
                 "sender_username, sent_at, text, reply_to, has_media) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (chat_id, msg.id, title, getattr(sender, "id", None), display_name(sender),
-                 getattr(sender, "username", None), msg.date.strftime("%Y-%m-%dT%H:%M:%SZ"), msg.raw_text or "",
-                 msg.reply_to_msg_id, int(msg.media is not None))).rowcount
+                 getattr(sender, "username", None), iso(msg.date), raw_text(msg),
+                 msg.reply_to_message_id, int(msg.media is not None))).rowcount
 
     async def backfill():
         """Updates are lost while the service is down or Telegram drops them, and a post to Chatwoot can fail:
@@ -524,18 +595,18 @@ async def run():
                 since = time.mktime(time.strptime(g["allowed_at"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
                 missing, posted = [], 0
                 try:
-                    async for msg in client.iter_messages(g["chat_id"], limit=500):
+                    async for msg in client.get_chat_history(g["chat_id"], limit=500):
                         if msg.date.timestamp() < since:
                             break
-                        if msg.action is not None or (msg.out and (msg.raw_text or "").startswith(CMD)):
+                        if msg.service or (msg.outgoing and raw_text(msg).startswith(CMD)):
                             continue
-                        sender = await msg.get_sender()
+                        sender = msg.from_user or msg.sender_chat
                         stored = store_group(g["chat_id"], g["title"], msg, sender)
                         # Our own sends never come back as events: only someone else's message is news.
-                        if not msg.out and (stored or cw_msg_of(g["chat_id"], msg.id) is None):
-                            missing.append((msg, sender))
-                    for msg, sender in reversed(missing):  # oldest first: a reply finds what it answers
-                        posted += await to_chatwoot(g["chat_id"], g["title"], msg, sender)
+                        if not msg.outgoing and (stored or cw_msg_of(g["chat_id"], msg.id) is None):
+                            missing.append(msg)
+                    for msg in reversed(missing):  # oldest first: a reply finds what it answers
+                        posted += await to_chatwoot(g["chat_id"], g["title"], msg, msg.from_user)
                 except Exception as e:
                     log.error("backfill chat=%s failed: %s", g["chat_id"], type(e).__name__)
                 if posted:
@@ -543,37 +614,36 @@ async def run():
             prune()
             await asyncio.sleep(BACKFILL_EVERY)
 
-    async def mirror(ev, text):
-        # Telethon may deliver our own sends as events before send_message returns their ids: give it a moment.
+    async def mirror(msg, text):
+        # An update of our own send may come before send_message returns its id: give it a moment.
         await asyncio.sleep(2)
-        if bridge_sent.take(ev.id):
+        if bridge_sent.take(msg.id):
             return
         if not OPERATOR_TOKEN:
-            log.info("phone out: user=%s len=%d (not mirrored: no operator token)", ev.chat_id, len(text))
+            log.info("phone out: user=%s len=%d (not mirrored: no operator token)", msg.chat.id, len(text))
             return
         if not text:
-            log.info("phone out: user=%s media without text, not mirrored", ev.chat_id)
+            log.info("phone out: user=%s media without text, not mirrored", msg.chat.id)
             return
         try:
-            conv = await cw.mirror(await ev.get_chat(), text, ev.id)
-            log.info("phone out: user=%s len=%d -> conversation %s", ev.chat_id, len(text), conv)
+            conv = await cw.mirror(msg.chat, text, msg.id)
+            log.info("phone out: user=%s len=%d -> conversation %s", msg.chat.id, len(text), conv)
         except Exception as e:
-            log.error("phone out: user=%s failed: %s", ev.chat_id, e)
+            log.error("phone out: user=%s failed: %s", msg.chat.id, e)
 
     async def deliver(user_id, content, attachments):
-        entity = await resolve(user_id)
+        await known(user_id)
         await pacer.wait(user_id)
-        await client.send_read_acknowledge(entity)
-        async with client.action(entity, "typing"):
-            await asyncio.sleep(typing_seconds(content))
+        await client.read_chat_history(user_id)
+        await typing(user_id, typing_seconds(content))
         if not attachments:
-            bridge_sent.add((await client.send_message(entity, content)).id)
+            bridge_sent.add((await client.send_message(user_id, content)).id)
             return
         for i, a in enumerate(attachments):
             f = io.BytesIO(await cw.download(a["data_url"]))
             f.name = urlsplit(a["data_url"]).path.rsplit("/", 1)[-1] or "file"
-            m = await client.send_file(entity, f, caption=content if i == 0 else None,
-                                       voice_note=a.get("file_type") == "audio" and f.name.endswith((".ogg", ".oga")))
+            send = getattr(client, send_method(a.get("file_type"), f.name))
+            m = await send(user_id, f, caption=content if i == 0 else "")
             bridge_sent.add(m.id)
 
     async def webhook(request):
@@ -645,11 +715,11 @@ async def run():
         reply_to = tg_msg_of(chat_id, int(quoted)) if quoted.isdigit() else None
         try:
             await pacer.wait(chat_id)
-            async with client.action(chat_id, "typing"):
-                await asyncio.sleep(typing_seconds(content))
-            m = await client.send_message(chat_id, content, reply_to=reply_to)
-        except errors.FloodWaitError as e:
-            log.error("group out: FLOOD_WAIT %ss (chat %s), message %s not sent", e.seconds, chat_id, p.get("id"))
+            await typing(chat_id, typing_seconds(content))
+            m = await client.send_message(chat_id, content, reply_parameters=types.ReplyParameters(
+                message_id=reply_to) if reply_to else None)
+        except errors.FloodWait as e:
+            log.error("group out: FLOOD_WAIT %ss (chat %s), message %s not sent", e.value, chat_id, p.get("id"))
             return
         bridge_sent.add(m.id)
         map_msg(chat_id, m.id, p["id"])  # a reply to our answer continues the thread in Chatwoot
@@ -658,10 +728,10 @@ async def run():
     async def send_one(user_id, p, content, attachments, first_contact):
         try:
             await deliver(user_id, content, attachments)
-        except errors.FloodWaitError as e:
-            log.error("private out: FLOOD_WAIT %ss (user %s), message %s not sent", e.seconds, user_id, p.get("id"))
+        except errors.FloodWait as e:
+            log.error("private out: FLOOD_WAIT %ss (user %s), message %s not sent", e.value, user_id, p.get("id"))
             return
-        except (errors.PeerFloodError, errors.UserPrivacyRestrictedError) as e:
+        except (errors.PeerFlood, errors.UserPrivacyRestricted) as e:
             log.error("private out: user=%s refused by Telegram: %s", user_id, type(e).__name__)
             return
         if first_contact:
@@ -675,9 +745,16 @@ async def run():
                  " (first contact)" if first_contact else "")
 
     async def healthz(_):
-        return web.Response(text="ok" if client.is_connected() else "telegram disconnected",
-                            status=200 if client.is_connected() else 503)
+        up = bool(client.is_connected)
+        return web.Response(text="ok" if up else "telegram disconnected", status=200 if up else 503)
 
+    await client.start()
+    me = client.me
+    if me.id != ME_ID:
+        sys.exit(f"session file says account {ME_ID}, Telegram says {me.id}: log in again")
+    log.info("account id=%s username=%s; phone mirror %s; groups to Chatwoot %s", me.id,
+             "@" + me.username if me.username else "-", "on" if OPERATOR_TOKEN else "off (no CW_OPERATOR_TOKEN)",
+             "on" if OPERATOR_TOKEN and INBOX_ID else "off (no CW_OPERATOR_TOKEN or CW_INBOX_ID)")
     app = web.Application(client_max_size=1 << 20)
     app.router.add_post("/chatwoot", webhook)
     app.router.add_get("/healthz", healthz)
@@ -687,22 +764,84 @@ async def run():
     log.info("listening :8080; %d allowed chats", len(db().execute("SELECT 1 FROM allowed_chats").fetchall()))
     asyncio.create_task(backfill())
     try:
-        await client.run_until_disconnected()
+        await idle()  # until SIGTERM (docker stop) or SIGINT
     finally:
+        await runner.cleanup()
         await http.close()
+        await client.stop()
 
 
 async def login():
-    from telethon import TelegramClient
+    from pyrogram import Client
     if not (API_ID and API_HASH):
         sys.exit("TG_API_ID and TG_API_HASH are required")
     os.umask(0o077)
-    client = TelegramClient(SESSION, API_ID, API_HASH)
+    client = Client(SESSION_NAME, api_id=API_ID, api_hash=API_HASH, workdir=DATA)
     await client.start()  # asks for phone, code and 2FA password on the terminal
-    me = await client.get_me()
+    me = client.me
     print(f"logged in: id={me.id} username={'@' + me.username if me.username else '-'}")
-    await client.disconnect()
+    await client.stop()
+
+
+def telethon_login(path=None):
+    """(dc_id, auth_key, [(peer id, access hash, type, phone)]) of a Telethon session file, read only."""
+    with sqlite3.connect(f"file:{path or TELETHON_SESSION}?mode=ro", uri=True) as c:
+        r = c.execute("SELECT dc_id, auth_key FROM sessions").fetchone()
+        if not (r and r[1]):
+            raise ValueError("the Telethon session has no login")
+        peers = [(pid, h, peer_type(pid), str(phone) if phone else None)
+                 for pid, h, phone in c.execute("SELECT id, hash, phone FROM entities")]
+    return r[0], bytes(r[1]), peers
+
+
+async def migrate():
+    """Carry the Telethon login over to Kurigram: the same account and authorization (no new code, no new device in
+    the account's session list), plus the users and groups Telethon had cached. The Telethon service must be
+    stopped first: one authorization must not run in two clients. Its file stays for a rollback."""
+    from pathlib import Path
+    from pyrogram import Client
+    from pyrogram.storage import SQLiteStorage
+    from pyrogram.storage.sqlite_storage import PROD
+    if not (API_ID and API_HASH):
+        sys.exit("TG_API_ID and TG_API_HASH are required")
+    if session_ready():
+        sys.exit(f"{SESSION} already holds a login: nothing to do")
+    # else an earlier attempt that did not finish (the connection dropped, the key failed): start over
+    if not os.path.isfile(TELETHON_SESSION):
+        sys.exit(f"no {TELETHON_SESSION}: log in with `userbot.py login` instead")
+    os.umask(0o077)
+    dc, key, peers = telethon_login()
+    for f in (SESSION, SESSION + "-journal"):
+        if os.path.exists(f):
+            os.remove(f)
+    st = SQLiteStorage(SESSION_NAME, workdir=Path(DATA))
+    await st.open()
+    await st.dc_id(dc)
+    await st.server_address(PROD[dc])
+    await st.port(443)
+    await st.api_id(API_ID)
+    await st.test_mode(False)
+    await st.auth_key(key)
+    await st.date(0)
+    await st.user_id(MIGRATING)  # Kurigram starts without a login prompt when it is set; the real id below
+    await st.is_bot(False)
+    await st.update_peers(peers)
+    await st.save()
+    await st.close()
+    client = Client(SESSION_NAME, api_id=API_ID, api_hash=API_HASH, workdir=DATA, no_updates=True)
+    try:
+        await client.start()
+    except Exception:
+        os.remove(SESSION)  # the key did not work: leave nothing that looks like a login
+        raise
+    me = client.me
+    await client.storage.user_id(me.id)
+    await client.storage.save()
+    await client.stop()
+    print(f"migrated: id={me.id} username={'@' + me.username if me.username else '-'}, {len(peers)} cached peers; "
+          f"{TELETHON_SESSION} kept for a rollback")
 
 
 if __name__ == "__main__":
-    asyncio.run(login() if sys.argv[1:2] == ["login"] else run())
+    cmd = sys.argv[1:2]
+    asyncio.run(login() if cmd == ["login"] else migrate() if cmd == ["migrate"] else run())

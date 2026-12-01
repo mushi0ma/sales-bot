@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests of tg-userbot's chat rules and message mapping (no Telegram, no Chatwoot): python3 -I test_userbot.py"""
-import os, sys, tempfile, time, unittest
+import os, sqlite3, sys, tempfile, time, unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +113,95 @@ class Housekeeping(unittest.TestCase):
         u.prune()
         with u.db() as c:
             self.assertEqual([r[0] for r in c.execute("SELECT delivery_id FROM deliveries")], ["new"])
+
+
+class Kurigram(unittest.TestCase):
+    """What the bridge takes from Kurigram's objects, on stand-ins with the same attributes."""
+
+    def test_iso_is_utc(self):
+        dt = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
+        self.assertEqual(u.iso(dt), "2026-12-01T09:30:00Z")
+        local = datetime.fromtimestamp(dt.timestamp())  # Kurigram's naive local datetime of the same moment
+        self.assertEqual(u.iso(local), "2026-12-01T09:30:00Z")
+
+    def test_raw_text(self):
+        self.assertEqual(u.raw_text(NS(text="Привет", caption=None)), "Привет")
+        self.assertEqual(u.raw_text(NS(text=None, caption="фото счётчика")), "фото счётчика")
+        self.assertEqual(u.raw_text(NS(text=None, caption=None)), "")
+        self.assertIs(type(u.raw_text(NS(text=type("Str", (str,), {})("x"), caption=None))), str, "plain str for sqlite")
+
+    def msg(self, **kw):
+        base = {k: None for k, _, _ in u.MEDIA_KINDS}
+        base.update(kw)
+        return NS(**base)
+
+    def test_media_of_message(self):
+        self.assertIsNone(u.media_of_message(self.msg()), "text or a link preview: nothing to attach")
+        kind, _, name, mime = u.media_of_message(self.msg(voice=NS(file_size=10, mime_type="audio/ogg")))
+        self.assertEqual((kind, name, mime), ("voice", "voice.ogg", "audio/ogg"))
+        kind, _, name, mime = u.media_of_message(self.msg(photo=NS(file_size=10)))
+        self.assertEqual((kind, name, mime), ("photo", "photo.jpg", "image/jpeg"), "a photo has no mime or name")
+        kind, _, name, mime = u.media_of_message(self.msg(document=NS(file_name="акт.pdf", mime_type="application/pdf")))
+        self.assertEqual((kind, name, mime), ("document", "акт.pdf", "application/pdf"))
+
+    def test_send_method(self):
+        self.assertEqual(u.send_method("audio", "voice.ogg"), "send_voice")
+        self.assertEqual(u.send_method("audio", "song.mp3"), "send_audio")
+        self.assertEqual(u.send_method("image", "a.png"), "send_photo")
+        self.assertEqual(u.send_method("video", "a.mp4"), "send_video")
+        self.assertEqual(u.send_method("file", "a.pdf"), "send_document")
+        self.assertEqual(u.send_method(None, "x"), "send_document")
+
+    def test_peer_type(self):
+        self.assertEqual(u.peer_type(42), "user")
+        self.assertEqual(u.peer_type(-4012345678), "group", "a basic group")
+        self.assertEqual(u.peer_type(-1001234567890), "supergroup")
+
+
+class Migrate(unittest.TestCase):
+    """The Telethon login is read as it is; Kurigram's session file counts as a login only with an account id."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def telethon(self, key=b"k" * 256):
+        path = os.path.join(self.dir, "userbot.session")
+        with sqlite3.connect(path) as c:
+            c.execute("CREATE TABLE sessions (dc_id integer primary key, server_address text, port integer, "
+                      "auth_key blob, takeout_id integer)")
+            c.execute("INSERT INTO sessions VALUES (2, '149.154.167.51', 443, ?, NULL)", (key,))
+            c.execute("CREATE TABLE entities (id integer primary key, hash integer not null, username text, "
+                      "phone integer, name text, date integer)")
+            c.executemany("INSERT INTO entities VALUES (?,?,?,?,?,?)",
+                          [(42, 111, "resident", 77010000000, "Айгерим", 0), (-1001234567890, 222, None, None, "Дом 5", 0),
+                           (-4012345678, 0, None, None, "Подъезд 2", 0)])
+        return path
+
+    def test_reads_login_and_peers(self):
+        dc, key, peers = u.telethon_login(self.telethon())
+        self.assertEqual((dc, key), (2, b"k" * 256))
+        self.assertIn((42, 111, "user", "77010000000"), peers)
+        self.assertIn((-1001234567890, 222, "supergroup", None), peers)
+        self.assertIn((-4012345678, 0, "group", None), peers)
+
+    def test_no_login_in_telethon_file(self):
+        with self.assertRaises(ValueError):
+            u.telethon_login(self.telethon(key=b""))
+
+    def kurigram(self, user_id):
+        path = os.path.join(tempfile.mkdtemp(dir=self.dir), "kurigram.session")
+        with sqlite3.connect(path) as c:
+            c.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, server_address TEXT, port INTEGER, "
+                      "api_id INTEGER, test_mode INTEGER, auth_key BLOB, date INTEGER NOT NULL, user_id INTEGER, "
+                      "is_bot INTEGER)")
+            c.execute("INSERT INTO sessions VALUES (2, '149.154.167.51', 443, 1, 0, ?, 0, ?, 0)", (b"k" * 256, user_id))
+        return path
+
+    def test_session_user(self):
+        self.assertIsNone(u.session_user(os.path.join(self.dir, "none.session")))
+        self.assertEqual(u.session_user(self.kurigram(555)), 555)
+        self.assertFalse(u.session_ready(self.kurigram(None)), "an unfinished login is no login")
+        self.assertFalse(u.session_ready(self.kurigram(u.MIGRATING)), "nor a migrate that did not finish")
 
 
 if __name__ == "__main__":

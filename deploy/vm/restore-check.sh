@@ -140,7 +140,7 @@ for svc in group-watcher voice tickets orchestrator tg-userbot; do
   fi
   # owners in the archive = owners of the live files (the services run as different users; a restore as root keeps them)
   tar -tvzf "$work/$svc.tgz" --numeric-owner | awk '{sub("/", ":", $2); print $2, $NF}' | sort > "$work/$svc.owners"
-  docker compose exec -T "$svc" sh -c 'cd /data && find . -type f ! -name "*-wal" ! -name "*-shm" ! -name userbot.session \
+  docker compose exec -T "$svc" sh -c 'cd /data && find . -type f ! -name "*-wal" ! -name "*-shm" ! -name "*-journal" ! -name "*.session" \
     -exec stat -c "%u:%g %n" {} +' < /dev/null | sed 's| \./| |' | sort > "$work/$svc.live-owners"
   cmp -s "$work/$svc.owners" "$work/$svc.live-owners" \
     || fail "$svc: file owners in the archive differ from live: $(diff "$work/$svc.owners" "$work/$svc.live-owners" | grep '^[<>]' | head -3 | tr '\n' ' ')"
@@ -148,12 +148,14 @@ for svc in group-watcher voice tickets orchestrator tg-userbot; do
   bad="$(grep '|integrity|' "$work/$svc.all" | grep -v '|ok$')"
   [ -n "$bad" ] && fail "$svc: integrity_check: $bad"
   grep -v '|integrity|' "$work/$svc.all" | sort > "$work/$svc.restored"
-  # the Telegram login (userbot.session) stays out of the backup on purpose
-  docker compose exec -T "$svc" python3 -I -c "$COUNTS" /data < /dev/null | grep -v '^userbot\.session/' | sort \
+  # the Telegram login (userbot.session of Telethon, kurigram.session) stays out of the backup on purpose
+  docker compose exec -T "$svc" python3 -I -c "$COUNTS" /data < /dev/null | grep -v '^[a-z]*\.session/' | sort \
     > "$work/$svc.live"
   compare "$svc" "$work/$svc.live" "$work/$svc.restored" || fail "$svc: tables missing"
 done
-[ -e "$work/sq/tg-userbot/userbot.session" ] && fail "tg-userbot: the Telegram login is in the backup"
+for s in userbot kurigram; do
+  [ -e "$work/sq/tg-userbot/$s.session" ] && fail "tg-userbot: the Telegram login ($s.session) is in the backup"
+done
 
 # ---------------------------------------------------------------- files
 echo "files"

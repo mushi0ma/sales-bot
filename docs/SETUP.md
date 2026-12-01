@@ -365,7 +365,7 @@ group-watcher читает диалог и извлекает три факта:
 
 - **Канал Telegram: userbot** (решение ментора): бот читает группы и пишет в личку от обычного аккаунта, как в
   WhatsApp. Bot API не используется (секрет `webhook-secret` ментора в Secret Manager стек не читает).
-- **Userbot** (`stack/tg-userbot/`, профиль compose `tg-userbot`, Telethon) на тестовом аккаунте (тестовая SIM):
+- **Userbot** (`stack/tg-userbot/`, профиль compose `tg-userbot`, Kurigram) на тестовом аккаунте (тестовая SIM):
 
   ```
   личка Telegram ─ userbot ─ inbox «Telegram (userbot)» (API) ─ продавец, как в WhatsApp
@@ -388,7 +388,10 @@ group-watcher читает диалог и извлекает три факта:
   - Запуск: `python3 -I bootstrap.py tg-userbot` (inbox, продавец, группы для group-watcher), затем
     `docker compose up -d group-watcher` и `docker compose --profile tg-userbot up -d --build tg-userbot`.
     Проверка без сети: `python3 -I stack/tg-userbot/test_userbot.py`.
-  - Telethon архивирован в феврале 2026: обновлений под новые версии Telegram не будет.
+  - Вход один раз: `docker compose --profile tg-userbot run --rm --no-deps tg-userbot login` (телефон, код, пароль
+    2FA) пишет `/data/kurigram.session`. Сервис до 01.12 работал на Telethon (архивирован в феврале 2026);
+    `... run --rm --no-deps tg-userbot migrate` переносит его вход без нового кода, при остановленном сервисе.
+    Файлы `*.session` в резервную копию не попадают.
 
 ## Проверки
 
