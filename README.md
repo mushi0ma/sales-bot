@@ -59,7 +59,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage и проверка восстановления из него |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
-`stack/orchestrator/test_funnel.py`, `test_review.py`, `test_playbook.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`, `test_lead.py`
+`stack/orchestrator/test_funnel.py`, `test_review.py`, `test_playbook.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`, `test_lead.py`, `stack/tickets/test_server.py`
 (логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
 распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:

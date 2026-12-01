@@ -401,6 +401,7 @@ python3 -I stack/orchestrator/test_review.py                         # анал�
 python3 -I stack/tg-userbot/test_userbot.py                          # правила доступа userbot
 python3 -I stack/voice/test_ending.py                                # конец звонка, ru и kk
 python3 -I stack/voice/test_lead.py                                  # перезвон по заявке, время перезвона
+python3 -I stack/tickets/test_server.py                              # окно приёма показаний 20–25
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # бот поддержки, 14 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py --seller'   # продавец, 16 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 12 сценариев
