@@ -232,6 +232,7 @@ services:
       - ./voice/campaigns.json:/app/campaigns.json:ro  # the `/call CAMPAIGN` note command
       - ./group-watcher/services.json:/app/services.json:ro
       - ./group-watcher/samples.json:/app/samples.json:ro
+      - ./group-watcher/samples-kk.json:/app/samples-kk.json:ro  # Kazakh needs: `watcher.py eval /app/samples-kk.json`
       - ./group-watcher/faq.py:/app/faq.py:ro
       - ./group-watcher/portrait.py:/app/portrait.py:ro  # the resident's portrait and buyer rating, for the operator
       - ./group-watcher/hints.py:/app/hints.py:ro  # what the operator could write now

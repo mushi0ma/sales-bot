@@ -36,6 +36,18 @@ class Logic(unittest.TestCase):
         self.assertEqual(w.prefilter("Доброе утро, соседи!"), [])
         self.assertEqual(w.prefilter("лифт"), [], "too short to judge")
 
+    def test_prefilter_kazakh_set(self):
+        """Every labelled Kazakh need (Cyrillic, Kazakh in Russian letters, Latin) reaches the model as its own
+        service: a house problem in Kazakh is often "X жоқ" or a verb, with no noun of a breakage in it."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        samples = json.load(open(os.path.join(here, "samples-kk.json"), encoding="utf-8"))
+        need = [s for s in samples if s["expect"]]
+        self.assertGreaterEqual(len(need), 40)
+        for s in need:
+            self.assertIn(s["expect"], w.prefilter(s["text"]), f"#{s['id']} {s['text']}")
+        for t in ("Қайырлы таң, көршілер!", "Бүгін кешке футбол ойнаймыз, кім барады?"):
+            self.assertEqual(w.prefilter(t), [], t)
+
     def test_quiet_hours(self):
         self.assertTrue(w.in_quiet_hours(utc(22)))
         self.assertTrue(w.in_quiet_hours(utc(3)))

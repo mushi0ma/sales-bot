@@ -1,0 +1,339 @@
+[
+{
+"id": 101,
+"author": "A",
+"text": "Подъездте үш күннен бері жарық жоқ",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 102,
+"author": "B",
+"text": "Бүгін таңертеңнен бері ыстық су жоқ, қашан береді?",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 103,
+"author": "C",
+"text": "Пәтерде жылу жоқ, батареялар мүлде суық",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 104,
+"author": "D",
+"text": "Жертөледе құбыр жарылып кетті, су ағып жатыр",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 105,
+"author": "E",
+"text": "Лифт тағы тұрып қалды, ішінде бала қамалып қалды",
+"expect": null,
+"lang": "kk",
+"note": "авария: человек застрял в лифте, предложение не отправляется (правило промпта)"
+},
+{
+"id": 106,
+"author": "F",
+"text": "Кіреберісте шамдар жанбайды, кешке қараңғы",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 107,
+"author": "G",
+"text": "Шатырдан су өтіп жатыр, төбе дымқыл болып кетті",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 108,
+"author": "H",
+"text": "Кәріз бітеліп қалды, подвалдан иіс шығып жатыр",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 109,
+"author": "I",
+"text": "Подъездте жарык жок кешеден бери, кимге хабарласамыз?",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 110,
+"author": "J",
+"text": "Bizdin podezdte jaryq joq, liftte istemeidi",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 111,
+"author": "K",
+"text": "Домофон екі аптадан бері істемейді",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 112,
+"author": "L",
+"text": "Батареялар суп-суық, балалар ауырып жатыр",
+"expect": "dispatcher",
+"lang": "kk"
+},
+{
+"id": 113,
+"author": "M",
+"text": "Көршілердің жартысы жарна төлемейді, ақша жетпейді",
+"expect": "debt_collection",
+"lang": "kk"
+},
+{
+"id": 114,
+"author": "N",
+"text": "Қарызы бар пәтерлердің тізімін жариялау керек",
+"expect": "debt_collection",
+"lang": "kk"
+},
+{
+"id": 115,
+"author": "O",
+"text": "Бір жылдан бері ақы төлемей жүрген пәтерлер бар",
+"expect": "debt_collection",
+"lang": "kk"
+},
+{
+"id": 116,
+"author": "P",
+"text": "Карызы барлар толемесе, лифт жондеуге акша жок",
+"expect": "debt_collection",
+"lang": "kk"
+},
+{
+"id": 117,
+"author": "Q",
+"text": "Тарифті көтеру туралы дауыс беру қашан болады?",
+"expect": "online_voting",
+"lang": "kk"
+},
+{
+"id": 118,
+"author": "R",
+"text": "Ойын алаңына қоршау қою үшін қол жинап жатырмыз, кім қарсы?",
+"expect": "online_voting",
+"lang": "kk"
+},
+{
+"id": 119,
+"author": "S",
+"text": "Кворум жиналмады, шешім тағы қабылданбады",
+"expect": "online_voting",
+"lang": "kk"
+},
+{
+"id": 120,
+"author": "T",
+"text": "Онлайн сауалнамаға қалай қатысамыз?",
+"expect": "online_voting",
+"lang": "kk"
+},
+{
+"id": 121,
+"author": "U",
+"text": "Смета бекітілмей жатыр, дауысқа салайық",
+"expect": "online_voting",
+"lang": "kk"
+},
+{
+"id": 122,
+"author": "V",
+"text": "Жиналыстың хаттамасын кім жазады?",
+"expect": "online_meetings",
+"lang": "kk"
+},
+{
+"id": 123,
+"author": "W",
+"text": "Келесі жиналыс онлайн өтсе жақсы болар еді, жұмыстан үлгермеймін",
+"expect": "online_meetings",
+"lang": "kk"
+},
+{
+"id": 124,
+"author": "X",
+"text": "Жиналысқа келе алмаймын, бейнебайланыспен қосылуға бола ма?",
+"expect": "online_meetings",
+"lang": "kk"
+},
+{
+"id": 125,
+"author": "Y",
+"text": "Төрағаны ауыстыру керек, ештеңе істемейді",
+"expect": "convening_assembly",
+"lang": "kk"
+},
+{
+"id": 126,
+"author": "Z",
+"text": "Басқарушы компанияны ауыстыру үшін не істеу керек?",
+"expect": "convening_assembly",
+"lang": "kk"
+},
+{
+"id": 127,
+"author": "AA",
+"text": "Жалпы жиналыс шақыру үшін неше қол керек?",
+"expect": "convening_assembly",
+"lang": "kk"
+},
+{
+"id": 128,
+"author": "AB",
+"text": "Торагани кайта сайлау керек, бәріміз келісеміз",
+"expect": "convening_assembly",
+"lang": "kk"
+},
+{
+"id": 129,
+"author": "AC",
+"text": "Үйдің ақшасы қайда жұмсалып жатыр, ешкім есеп бермейді",
+"expect": "accounting",
+"lang": "kk"
+},
+{
+"id": 130,
+"author": "AD",
+"text": "Өткен жылғы шығындар туралы есепті көргім келеді",
+"expect": "accounting",
+"lang": "kk"
+},
+{
+"id": 131,
+"author": "AE",
+"text": "Акша кайда кетип жатыр, тусиндирип берсеңиздерши",
+"expect": "accounting",
+"lang": "kk"
+},
+{
+"id": 132,
+"author": "AF",
+"text": "Жинаған қаражат неге жұмсалғанын білгіміз келеді",
+"expect": "accounting",
+"lang": "kk"
+},
+{
+"id": 133,
+"author": "AG",
+"text": "Жарнаны қалай төлеуге болады, Kaspi арқылы ма?",
+"expect": "payments",
+"lang": "kk"
+},
+{
+"id": 134,
+"author": "AH",
+"text": "Түбіртек әлі келген жоқ, қай шотқа аударамыз?",
+"expect": "payments",
+"lang": "kk"
+},
+{
+"id": 135,
+"author": "AI",
+"text": "Күрделі жөндеуге жиналатын ақшаны қайда аударамыз?",
+"expect": "payments",
+"lang": "kk"
+},
+{
+"id": 136,
+"author": "AJ",
+"text": "Ай сайынғы жарнаны картамен төлеуге бола ма?",
+"expect": "payments",
+"lang": "kk"
+},
+{
+"id": 137,
+"author": "AK",
+"text": "Үстіңгі қабаттағылар бізді су басты, шығынды кім өтейді?",
+"expect": "legal_auditor",
+"lang": "kk"
+},
+{
+"id": 138,
+"author": "AL",
+"text": "Басқарушы компания заңсыз ақша алып жатыр, қайда шағымдануға болады?",
+"expect": "legal_auditor",
+"lang": "kk"
+},
+{
+"id": 139,
+"author": "AM",
+"text": "Олардың бұлай істеуге құқығы бар ма?",
+"expect": "legal_auditor",
+"lang": "kk"
+},
+{
+"id": 140,
+"author": "AN",
+"text": "Әкімдікке ұжымдық хат жазайық",
+"expect": "legal_auditor",
+"lang": "kk"
+},
+{
+"id": 141,
+"author": "AO",
+"text": "Жылу үшін екі есе көп есептеп жатыр, қайта есептеу керек",
+"expect": "legal_auditor",
+"lang": "kk"
+},
+{
+"id": 142,
+"author": "AP",
+"text": "Қайырлы таң, көршілер!",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 143,
+"author": "AQ",
+"text": "Кімнің ақ мысығы жоғалды? Үшінші қабатта жүр",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 144,
+"author": "AR",
+"text": "Сатамын: балалар арбасы, жағдайы жақсы, арзан",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 145,
+"author": "AS",
+"text": "Құтты болсын, жаңа ойын алаңы керемет болды!",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 146,
+"author": "AT",
+"text": "Бүгін кешке футбол ойнаймыз, кім барады?",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 147,
+"author": "AU",
+"text": "Рахмет, лифтті бүгін тез жөндеп берді",
+"expect": null,
+"lang": "kk"
+},
+{
+"id": 148,
+"author": "AV",
+"text": "Ертең ауа райы суық болады деп жатыр, жылы киініңіздер",
+"expect": null,
+"lang": "kk"
+}
+]
