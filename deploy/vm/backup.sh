@@ -3,7 +3,7 @@
 # (systemd timer salesbot-backup), streams straight to the bucket, nothing on local disk:
 #   <db>.dump        pg_dump -Fc of Chatwoot, agents and Twenty (the cards operators also edit by hand)
 #   <service>.tgz    the SQLite state of the stack's own services (deploy/vm/snapshot.py: consistent copies):
-#                    group-watcher (needs, offers, opt-outs, funnel), voice (calls, leads, campaigns), tickets,
+#                    group-watcher (needs, offers, opt-outs, funnel), voice (calls, leads, campaigns),
 #                    orchestrator (events already applied to the cards), tg-userbot (chat map, without the login)
 #   <files>.tgz      Chatwoot attachments (voice notes, photos) and Twenty's files
 # Not backed up, on purpose: the WhatsApp and Telegram sessions (secrets: a new QR or login instead), Langfuse traces,
@@ -32,7 +32,6 @@ for spec in "cw-postgres chatwoot_production" "agents-postgres fazerai_agents_db
 done
 put group-watcher.tgz snapshot group-watcher /data
 put voice.tgz snapshot voice /data
-put tickets.tgz snapshot tickets /data
 put orchestrator.tgz snapshot orchestrator /data
 put tg-userbot.tgz snapshot tg-userbot /data --skip userbot.session --skip kurigram.session
 put chatwoot-storage.tgz docker compose exec -T cw-rails tar -C /app/storage -czf - .

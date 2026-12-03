@@ -142,10 +142,10 @@ services:
       MIGRATION_DATABASE_URL: postgres://postgres:${AGENTS_POSTGRES_PASSWORD:?}@agents-postgres:5432/fazerai_agents_db
       DATABASE_URL: postgres://fazerai_app:${AGENTS_APP_DB_PASSWORD:?}@agents-postgres:5432/fazerai_agents_db
       LANGGRAPH_DATABASE_URL: postgres://fazerai_app:${AGENTS_APP_DB_PASSWORD:?}@agents-postgres:5432/fazerai_agents_db
-      # Internal services reachable over http with the SSRF guard ON (host:port only): Chatwoot, the mock
-      # dispatcher used by the ticket HTTP tools (tool allowedHosts must name it), the LiteLLM gateway to Gemini,
-      # group-watcher's reply check (the seller's external guardrail; patches/agents-external-check-internal-targets).
-      SSRF_INTERNAL_TARGETS: cw-rails:3000,tickets:8080,litellm:4000,group-watcher:8080
+      # Internal services reachable over http with the SSRF guard ON (host:port only): Chatwoot, the LiteLLM
+      # gateway to Gemini, group-watcher's reply check (the seller's external guardrail;
+      # patches/agents-external-check-internal-targets).
+      SSRF_INTERNAL_TARGETS: cw-rails:3000,litellm:4000,group-watcher:8080
       # stack/patches/agents-embedding-dimensions.patch: ask Matryoshka embedders for 1536-wide vectors.
       EMBEDDING_SEND_DIMENSIONS: "true"
       # No calls to app.fazer.ai (announcements / update check).
@@ -377,31 +377,6 @@ services:
     depends_on: [cw-rails]
     restart: unless-stopped
 
-  # Mock dispatcher (ticket) service: stdlib Python + SQLite, internal network only (no published port).
-  tickets:
-    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
-    command: [python3, -I, -u, /app/server.py]
-    networks: [internal]
-    environment:
-      TICKETS_API_TOKEN: ${TICKETS_API_TOKEN:?run render-env.sh}
-      TICKETS_DB: /data/tickets.db
-      # Monthly window for meter readings (days, inclusive) in the УК's local time; keep agent/knowledge.md in step.
-      READINGS_WINDOW: ${READINGS_WINDOW:-20-25}
-      UK_UTC_OFFSET: ${UK_UTC_OFFSET:-5}
-    volumes:
-      - ./tickets/server.py:/app/server.py:ro
-      - tickets_data:/data
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 128m
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
-
   # Telegram userbot (a real account, MTProto) <-> Chatwoot API inbox: private chats to the seller, allowed groups as
   # group conversations for group-watcher (patch chatwoot-api-group-messages). Default deny: only chats allowed with
   # `/salesbot allow` from the account itself, and private chats of their members. Session = secret (volume).
@@ -432,32 +407,26 @@ services:
     depends_on: [cw-rails]
     restart: unless-stopped
 
-  # Speech-to-text for voice notes: Gemini through LiteLLM, faster-whisper (baked in at build) as the fallback.
+  # Speech-to-text for voice notes (agents' OpenAI-style call): Gemini through LiteLLM, ~1 s a note, ru and kk.
   stt:
-    build:
-      context: ./stt
-      args:
-        WHISPER_MODEL: ${WHISPER_MODEL:-large-v3-turbo}
-    image: salesbot/stt:local
+    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    command: [python3, -I, -u, /app/server.py]
     networks: [internal]
     environment:
       STT_API_TOKEN: ${STT_API_TOKEN:?run render-env.sh}
-      STT_THREADS: "4"
-      # Voice notes go to Gemini through LiteLLM first (~1 s, Russian and Kazakh); whisper here is the fallback.
-      # Empty STT_LLM_URL keeps every note on the VM (whisper only, 10-15 s a note, weak Kazakh).
-      STT_LLM_URL: ${STT_LLM_URL-http://litellm:4000/v1/chat/completions}
       STT_LLM_KEY: ${LITELLM_MASTER_KEY:?}
+    volumes:
+      - ./stt/server.py:/app/server.py:ro
     read_only: true
-    tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    mem_limit: 2560m
+    mem_limit: 128m
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 60s
+      start_period: 10s
     restart: unless-stopped
 
   agents-postgres:
@@ -478,7 +447,7 @@ services:
 
 networks:
   default:
-  # No route to the internet: stt and tickets need none (and onnxruntime inside stt carries telemetry code).
+  # No route to the internet: stt needs none (LiteLLM is on this network too).
   internal:
     internal: true
 
@@ -489,7 +458,6 @@ volumes:
   redis_data:
   agents_storage:
   agents_postgres:
-  tickets_data:
   tgu_data:
   caddy_data:
   caddy_config:

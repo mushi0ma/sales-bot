@@ -101,7 +101,7 @@ TESTER_ATTR = "salesbot_tester"
 # so the seller answers them in private without an operator ticking each classmate by hand. Off outside tests.
 AUTO_TESTERS = E("AUTO_TESTERS", "false").lower() == "true"
 # The seller's Chatwoot agent bot (bootstrap.py SELLER_NAME): only its private notes in a person's conversation are
-# a handoff to a manager (seller-prompt.md). Notes of other bots (the support agent) never touch the sales funnel.
+# a handoff to a manager (seller-prompt.md). Notes of any other bot never touch the sales funnel.
 SELLER_BOT = E("SELLER_BOT_NAME", "Продавец e-KNOT (тест)")
 # Level 1 of the dialog core (dialog/extract.py): role, house and apartments from the person's private messages,
 # checked by code, kept per contact, shown to the seller (contact attribute PROFILE_ATTR, bootstrap.py

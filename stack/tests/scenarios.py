@@ -3,19 +3,16 @@
 base and factual-grounding guardrail). Nothing is re-implemented here: a scenario only states what the pipeline
 must DO (which tools it calls or must not call) and that the reply survived the agent's own grounding check.
 
-    python3 -I tests/scenarios.py [name ...]           # support agent, scenarios.json (inside the VM, from the stack dir)
-    python3 -I tests/scenarios.py --seller [name ...]  # seller agent, seller-scenarios.json
+    python3 -I tests/scenarios.py [name ...]     # the seller, seller-scenarios.json (inside the VM, from the stack dir)
 
 Scenario fields:
-  say                 resident message, or a list of messages sent in turn to the same playground thread
+  say                 the person's message, or a list of messages sent in turn to the same playground thread
   calls[], not_calls[] tools that must / must not be called (over the whole thread)
-  no_numbers          the last reply (after a handoff: its customerMessage, as in production) states no figure except phones and figures the resident wrote
-  reply_has_from_tool tool name or list: the last reply repeats at least one figure each of these tools returned
+  no_numbers          the last reply (after a handoff: its customerMessage, as in production) states no figure except phones and figures the person wrote
   reply_has           list; each item a substring, or a list of alternatives, the last reply must contain (case-insensitive)
   reply_not           list of substrings no reply in the thread may contain (case-insensitive)
-The seller's replies are also checked for stock AI phrases and markdown (SELLER_STYLE): it must read like a person.
-Run it after every change of model, prompt or tools. Playground has no Chatwoot conversation, so tickets it
-creates carry no phone (test data).
+Replies are also checked for stock AI phrases and markdown (SELLER_STYLE): the seller must read like a person.
+Run it after every change of model, prompt or tools.
 """
 import json, pathlib, re, sys
 
@@ -74,26 +71,18 @@ def run(a, agent_id, sc, style=()):
             errs.append(f"reply lacks {alts}")
     every = " ".join(replies).lower()
     errs += [f"reply says {x!r}" for x in [*sc.get("reply_not", []), *style] if x.lower() in every]
-    srcs = sc.get("reply_has_from_tool") or []
-    for src in [srcs] if isinstance(srcs, str) else srcs:
-        out = " ".join(str(t.get("output")) for t in trace if t.get("type") == "tool_result" and t.get("name") == src)
-        if not figures(reply) & figures(out):
-            errs.append(f"reply repeats no figure from {src}")
     return errs, reply, called, notes
 
 
 def main():
-    args = sys.argv[1:]
-    seller = "--seller" in args
-    only = set(args) - {"--seller"}
-    cases = json.loads((pathlib.Path(__file__).parent / ("seller-scenarios.json" if seller else "scenarios.json"))
-                       .read_text())
+    only = set(sys.argv[1:]) - {"--seller"}  # --seller: the old flag, now the only agent
+    cases = json.loads((pathlib.Path(__file__).parent / "seller-scenarios.json").read_text())
     cases = [c for c in cases if not only or c["name"] in only]
     a = b.Agents().login()
-    ag = b.find_agent(a, b.SELLER_NAME if seller else None) or b.die("agent missing")
+    ag = b.find_agent(a) or b.die("seller agent missing; run bootstrap.py seller")
     failed = unchecked = 0
     for sc in cases:
-        errs, reply, called, notes = run(a, ag["id"], sc, SELLER_STYLE if seller else ())
+        errs, reply, called, notes = run(a, ag["id"], sc, SELLER_STYLE)
         failed += bool(errs)
         print(f"  {sc['name']:16} {'PASS' if not errs else 'FAIL: ' + '; '.join(errs)} | {called} | "
               f"{reply[:90].replace(chr(10), ' ')}", flush=True)

@@ -46,7 +46,7 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/group-watcher/` | потребности в группах и предложения в личку: фильтр по словам ru/kk, пачка сообщений в Gemini Flash-Lite раз в минуту, правила отправки («стоп», 1 предложение в 7 дней, тихие часы 21–09, лимит в день); `faq.py`: ответы в группе по смыслу вопроса, из базы e-KNOT и из ответов самих участников |
 | `stack/group-watcher/services.json` | 7 услуг eknot.me и Аудитор ЖКХ (zhkh.zerde.site): что дают, признаки потребности, текст предложения; из него же база знаний продавца |
 | `stack/voice/` | голосовой агент: входящие звонки, обзвон (`dial.sh`, по списку с повторами `obzvon.py`, поводы в `campaigns.json`), итоги в `voice.db` и в Chatwoot |
-| `stack/agent/` | промпты продавца и бота поддержки, ответы на возражения, справочник УК |
+| `stack/agent/` | промпт продавца и ответы на возражения |
 | `stack/dialog/` | ядро диалога в коде: роль, дом и число квартир из реплик человека в личке, каждый факт проверен его словами (`extract.py`); стадия продажи (`stages.py`), следующий шаг продавца (`policy.py`) с расчётом цены (`tariff.py`), проверка его ответа до и после отправки (`check.py`) |
 | `stack/kb/` | снимки страниц услуг eknot.me; `refresh.py` раз в неделю показывает, что изменилось на сайте |
 | `stack/tg-userbot/` | Telegram через обычный тестовый аккаунт (userbot): личка к продавцу, группы в Chatwoot групповыми диалогами (патч `chatwoot-api-group-messages`), их читает тот же group-watcher |
@@ -54,15 +54,15 @@ LiteLLM ─ Gemini (Vertex AI); трассы LiteLLM и звонков ─ Langf
 | `stack/orchestrator/`, `stack/events/` | шина событий: очередь в сервисе-источнике, приём, роли `card` (карточка в Twenty, воронка в `funnel.py`) `review` (ИИ-аналитик, `review.py`) и `playbook` (правила продавца из разборов с одобрением человека, `playbook.py`) |
 | `stack/platform.yml`, `stack/platform/` | Twenty, Hatchet, Langfuse и их хранилища; `setup.py`: токены, поля и стадии карточек |
 | `stack/litellm/config.yaml` | единый вход к Gemini, жёсткие лимиты запросов в минуту и в день на каждую модель |
-| `stack/bootstrap.py` | настройка Chatwoot и agents: агенты, инструменты, база знаний, вебхуки |
-| `stack/tests/` | сценарии через настоящий конвейер agents: 14 для бота поддержки, 16 для продавца; живая личка с голосовыми и фото, группа и звонки: `live_dm.py`, `live_group.py`, `live_call.py` |
+| `stack/bootstrap.py` | настройка Chatwoot и agents: продавец, база знаний, голосовые и фото, вебхуки |
+| `stack/tests/` | сценарии продавца через настоящий конвейер agents (16); живая личка с голосовыми и фото, группа и звонки: `live_dm.py`, `live_group.py`, `live_call.py` |
 | `deploy/` | деплой на ВМ Google Cloud через IAP, секреты из Secret Manager, ночной бэкап в Cloud Storage и проверка восстановления из него |
 
 Проверки: `python3 -I stack/group-watcher/test_watcher.py`, `stack/dialog/test_extract.py`, `stack/events/test_outbox.py`,
-`stack/orchestrator/test_funnel.py`, `test_review.py`, `test_playbook.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`, `test_lead.py`, `stack/tickets/test_server.py`
+`stack/orchestrator/test_funnel.py`, `test_review.py`, `test_playbook.py`, `stack/tg-userbot/test_userbot.py`, `stack/voice/test_ending.py`, `test_lead.py`
 (логика без сети); на ВМ
 `docker compose exec group-watcher python3 -I /app/watcher.py eval /app/samples.json` (точность и полнота
-распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py` и `--seller`. Цифры для ежедневного отчёта:
+распознавания; `dialog-eval /app/dialog-samples.json` для фактов из лички), `python3 -I tests/scenarios.py`. Цифры для ежедневного отчёта:
 `docker compose exec group-watcher python3 -I /app/watcher.py report [дней]` (воронка от сообщения в группе до лида).
 
 Развёртывание и эксплуатация: [docs/SETUP.md](docs/SETUP.md). Открытые задачи: [docs/BACKLOG.md](docs/BACKLOG.md). Секреты только в Google Secret

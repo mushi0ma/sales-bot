@@ -28,12 +28,12 @@
 | `stack/litellm/config.yaml` | модели Gemini и жёсткие лимиты rpm/rpd на каждую |
 | `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) только для Chatwoot |
 | `stack/group-watcher/` | потребности в группах WhatsApp и Telegram → ответ в группе, предложение в личку (путь A), каталог услуг, датасет |
-| `stack/agent/` | промпты: бот поддержки (`system-prompt.md`, `knowledge.md`) и продавец (`seller-prompt.md`) |
+| `stack/agent/` | промпт продавца (`seller-prompt.md`) и ответы на возражения (`seller-objections.md`) |
 | `stack/dialog/` | ядро диалога в коде, общее для чата и голоса: `extract.py` (уровень 1) роль, дом, число квартир из реплик человека, проверенные его словами; `stages.py` (2) стадия продажи; `policy.py` (3) следующий шаг, `tariff.py` расчёт цены для дома; `check.py` (4) проверка ответа продавца |
 | `stack/voice/` | голосовой агент: звонки в WhatsApp и обзвон от имени председателя ОСИ (`dial.sh`, `obzvon.py`, `campaigns.json`) |
-| `stack/tickets/`, `stack/stt/`, `stack/tg-userbot/` | тестовая диспетчерская, распознавание голосовых, Telegram-userbot |
+| `stack/stt/`, `stack/tg-userbot/` | распознавание голосовых, Telegram-userbot |
 | `stack/patches/` | наши патчи к vendor: эмбеддинги agents, внешняя проверка ответа agents (`group-watcher`), конец хода на передаче менеджеру, длина атрибутов в промпте и атрибуты как источник для проверки фактов, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
-| `stack/tests/` | сценарии через настоящий конвейер agents: бот поддержки и `--seller` |
+| `stack/tests/` | сценарии продавца через настоящий конвейер agents, живая личка, группа и звонки |
 
 ## Что нужно на ноутбуке
 
@@ -50,8 +50,8 @@ deploy/sync.sh                         # stack/ и deploy/ -> ВМ
 deploy/ssh.sh 'sudo bash /srv/salesbot/deploy/vm/provision.sh "$USER"'   # один раз
 deploy/ssh.sh 'bash /srv/salesbot/deploy/vm/fetch-vendor.sh'             # vendor/ по vendor.lock + патчи
 deploy/ssh.sh 'cd /srv/salesbot/stack && ./render-env.sh && docker compose build && docker compose up -d'
-deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I bootstrap.py all'    # Chatwoot, agents, vault, бот поддержки, база, макрос
-deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I bootstrap.py group-watcher && python3 -I bootstrap.py seller'
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I bootstrap.py all'    # Chatwoot, agents, vault, макрос, продавец
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I bootstrap.py group-watcher'
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose up -d --force-recreate group-watcher'  # прочитать GW_*
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I platform/setup.py all && docker compose up -d'  # Hatchet, Twenty
 ```
@@ -72,13 +72,14 @@ deploy/sync.sh
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose up -d'           # пересоздаёт изменившиеся сервисы
 ```
 
-- Файлы, смонтированные в контейнер (`watcher.py`, `services.json`, `events/outbox.py`, `dialog/extract.py`, `tickets/server.py`,
+- Файлы, смонтированные в контейнер (`watcher.py`, `services.json`, `events/outbox.py`, `dialog/extract.py`, `stt/server.py`,
   `litellm/config.yaml`), подхватываются только после `docker compose up -d --force-recreate <сервис>`: `sync.sh`
   заменяет файл новым, а контейнер до пересоздания видит старый.
 - Промпты, база знаний и настройки агентов живут в agents: после правки `stack/agent/*` или `services.json`
-  запустить нужный шаг (`agent`, `knowledge`, `seller`). Повторный запуск перезапишет ручные правки в консоли agents.
+  запустить шаг `seller`. Повторный запуск перезапишет ручные правки в консоли agents (кроме одобренных правил
+  из разборов в конце промпта: их шаг сохраняет).
 - Новая версия vendor: поменять коммит в `deploy/vendor.lock`, `fetch-vendor.sh`, `docker compose build <сервис>`,
-  затем оба набора сценариев (ниже).
+  затем сценарии продавца (ниже).
 - Новый секрет: `deploy/secrets.sh`, затем на ВМ `./render-env.sh` и `docker compose up -d`. `render-env.sh`
   сохраняет ключи, которые записали `bootstrap.py` и `platform/setup.py` (`CW_TGU_*`, `GW_*`, `HATCHET_*`,
   `TWENTY_API_KEY`).
@@ -99,7 +100,7 @@ Trafilatura теряет на этих страницах таблицу тар�
 | agents (консоль, playground) | только туннель: `deploy/ssh.sh -- -N -L 3100:127.0.0.1:3100`, http://localhost:3100 | `curl -s localhost:3100/api/health` |
 | LiteLLM | только туннель: `deploy/ssh.sh -- -N -L 4000:127.0.0.1:4000`, ключ `LITELLM_MASTER_KEY` | `/health/liveliness` |
 | Twenty (карточки), Langfuse (трассы), Hatchet (события, запуски ролей) | только туннель: `deploy/ssh.sh -- -N -L 3300:127.0.0.1:3300 -L 3200:127.0.0.1:3200 -L 8888:127.0.0.1:8888`, затем http://localhost:3300, :3200, :8888; логины в `~/secrets/platform-admin.env` | `docker compose ps` → healthy |
-| Postgres ×3, Redis ×2, ClickHouse, MinIO, tickets, stt, group-watcher, orchestrator | только внутри docker-сети ВМ | `docker compose ps` → healthy |
+| Postgres ×3, Redis ×2, ClickHouse, MinIO, stt, group-watcher, orchestrator | только внутри docker-сети ВМ | `docker compose ps` → healthy |
 
 Наружу открыты только 80 и 443 (Caddy). Сертификат Caddy получит, когда `PUBLIC_DOMAIN` начнёт указывать на
 внешний IP ВМ. Логи: `deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose logs -f agents'`. Стек
@@ -112,7 +113,7 @@ Trafilatura теряет на этих страницах таблицу тар�
 
 | Модель | Кто вызывает | Лимит (config.yaml) |
 |---|---|---|
-| `gemini-3.8-flash` | ответы бота поддержки и продавца, чтение фото | 40 rpm, 1000 rpd |
+| `gemini-3.8-flash` | ответы продавца, чтение фото | 40 rpm, 1000 rpd |
 | `gemini-3.5-flash-lite` | поиск потребностей (group-watcher), проверка фактов, запасная модель агентов | 50 rpm, 3000 rpd |
 | `gemini-4-argon` | только офлайн-задачи (разбор сложных случаев), в боевом конвейере не вызывается | 5 rpm, 30 rpd |
 | `gemini-embedding-001` | база знаний (RAG), 1536 измерений | 300 rpm, 5000 rpd |
@@ -132,13 +133,12 @@ Trafilatura теряет на этих страницах таблицу тар�
 - **Внешняя проверка ответа.** Патч `agents-external-check-internal-targets.patch` разрешает внешней проверке
   (`guardrails.external`) адрес `http://group-watcher:8080` (http только для имени сервиса без точки; ходит только
   к `SSRF_INTERNAL_TARGETS`, остальная внутренняя сеть закрыта).
-- **Размышления Flash минимальные** (`reasoning_effort: minimal` в `config.yaml`). С `low` шаг с передачей
-  менеджеру всё равно думал 600–1150 токенов (7–34 с); с `minimal` модель тратит 2–7 с на весь ход, 44–264
-  токена. Сценарии продавца, живая личка и группа проходят так же.
+- **Размышления Flash минимальные** (`reasoning_effort: minimal` в `config.yaml`): с `low` модель подолгу думает
+  на шаге передачи менеджеру.
 - **Передача менеджеру завершает ход.** Патч `agents-handoff-ends-turn.patch`: после успешного
   `handoff_to_human` с фразой для человека граф не зовёт модель ещё раз (её текст runtime всё равно выбрасывал, а
-  Gemini на этом шаге часто отдавал пустой ответ, который agents повторял, иногда через запасную модель:
-  +1,5–6 с). Фраза передачи закрывает ход в истории. Только для входящего хода; плейграунд и проактивные
+  Gemini на этом шаге часто отдавал пустой ответ, который agents повторял, иногда через запасную модель).
+  Фраза передачи закрывает ход в истории. Только для входящего хода; плейграунд и проактивные
   сообщения как в upstream.
 - **Поиск по базе до модели.** Пока открыто окно продавца (3 с), group-watcher ищет по базе знаний продавца
   (`POST /v1/knowledge/search` agents, около 0,9 с) по новой реплике человека (короткий ответ вроде «80» вместе с
@@ -149,26 +149,25 @@ Trafilatura теряет на этих страницах таблицу тар�
   (`ATTRIBUTE_VALUE_MAX=1500`), а `agents-source-attributes.patch` даёт проверке фактов атрибуты из
   `GROUNDING_ATTRIBUTE_SOURCES` (`salesbot_kb`, `salesbot_kb_more`, `salesbot_next`) как источник наравне с
   `search_knowledge`. Без второго патча проверка считала цены из отрывков неподтверждёнными и переписывала ответ.
-  Первый ответ на 5 живых сценариях: медиана была 15,5 с, стала около 10 с; ход с передачей менеджеру 26 с.
   Выключить: `KB_PREFETCH=off` у group-watcher.
-- После смены модели, промпта или инструментов: оба набора сценариев (раздел «Проверки»).
+- После смены модели, промпта или инструментов: сценарии продавца (раздел «Проверки»).
 
-## Кому отвечают агенты
+## Кому отвечает продавец
 
-Оба агента в `mode: production` отвечают сами, но **только тестировщикам** и **только в личке**: правило допуска
+Продавец в `mode: production` отвечает сам, но **только тестировщикам** и **только в личке**: правило допуска
 agents `contactAuth` = атрибут контакта `salesbot_tester` («Тестировщик бота») **и** тип диалога `individual`.
 Остальным молча ничего (без копии и без handoff). В WhatsApp-группе агенты не пишут никогда: группы читает
 group-watcher.
 
 - Добавить тестировщика: Chatwoot → контакт → «Атрибуты контакта» → «Тестировщик бота» ✓, или
   `python3 -I bootstrap.py testers <contact_id>...` (только явные id).
-- Режим «молчит до `/teste`»: `AGENT_MODE=test python3 -I bootstrap.py agent` (то же для `seller`).
-- Открыть всем: `BOT_AUDIENCE=everyone`. bootstrap откажется, пока в `knowledge.md` тестовые заглушки, и после
-  записи читает агента обратно: если гейт не включён, падает.
+- Режим «молчит до `/teste`»: `AGENT_MODE=test python3 -I bootstrap.py seller`.
+- Открыть всем: `BOT_AUDIENCE=everyone python3 -I bootstrap.py seller` (любая личка, группы по-прежнему нет).
+  С `testers` bootstrap после записи читает агента обратно: если гейт не включён, падает.
 - `/reset` в диалоге сбрасывает память бота.
 
 Привязка inbox: один inbox = один агент. WhatsApp-номер (Chatwoot inbox 2) привязан к продавцу:
-`python3 -I bootstrap.py bind-cw 2 seller`, inbox «Telegram (userbot)» тоже (`bootstrap.py tg-userbot` делает это
+`python3 -I bootstrap.py bind-cw 2`, inbox «Telegram (userbot)» тоже (`bootstrap.py tg-userbot` делает это
 сам). Автоназначение в inbox должно быть выключено (`bind-cw` делает это сам), иначе Chatwoot назначает диалог
 оператору и бот молчит (`taken_over`).
 
@@ -274,7 +273,7 @@ group-watcher.
 0,2–0,8 с перед каждым сообщением). Факты только из базы знаний «Услуги e-KNOT (eknot.me)». Цены называет только публичные, с оговоркой,
 что точный расчёт делает менеджер. На цену и подключение ставит метку `lead` и
 передаёт диалог менеджеру e-KNOT. Жилищные споры направляет в бесплатный Аудитор ЖКХ (zhkh.zerde.site). На
-прямой вопрос «вы бот?» отвечает «цифровой помощник e-KNOT». Настройки голосовых и фото копирует у бота поддержки.
+прямой вопрос «вы бот?» отвечает «цифровой помощник e-KNOT». Голосовые и фото: раздел ниже.
 
 **Что человек сказал о себе** (уровень 1 ядра диалога, `stack/dialog/extract.py`, вызывает group-watcher). Через
 0,8 с после последней реплики человека в личке (`DIALOG_DEBOUNCE_SECONDS`: быстрая пачка сообщений = один разбор)
@@ -297,8 +296,7 @@ group-watcher читает диалог и извлекает три факта:
 (`attributeContext`) и не переспрашивает (правило 8 промпта), уже в ответе на ту реплику, где факт назван: agents
 берёт атрибуты контакта только из вебхуков своего бота, поэтому group-watcher следом ставит атрибут диалога
 `salesbot_profile_at` (время, без личных данных), и Chatwoot шлёт боту `conversation_updated` со свежим контактом.
-Разбор (модель ~0,8 с) заканчивается за ~2 с после реплики, раньше окна продавца (`debounce` 3 с).
-Проверено вживую (`tests/live_dm.py`, сценарий `facts-same-turn`). В карточку
+Разбор заканчивается раньше окна продавца (`debounce` 3 с). В карточку
 уходит событие `profile.updated`: роль, «Дом со слов», «Квартир в доме» и заметка с цитатами. Стадию воронки
 уровень 1 не меняет. «стоп» удаляет профиль и атрибут в Chatwoot, а в карточке роль, дом, квартиры и заметки «Со
 слов человека»; после него реплики не читаются.
@@ -341,25 +339,19 @@ group-watcher читает диалог и извлекает три факта:
   /app/dialog-samples.json` печатает по каждому полю верные, пропущенные и ложные и задержку модели. Ложный факт
   хуже пропуска: при правке промпта или проверок `wrong` должен остаться 0.
 
-## Бот поддержки: заявки, голосовые, фото, справочник
+## Голосовые и фото в личке
 
-- **Заявки** ведёт мок-сервис `tickets` (`stack/tickets/server.py`), инструменты агента `create_ticket`,
-  `get_my_tickets`, `add_ticket_note`, `submit_meter_reading`. Сроки (`SLA`) вымышленные, модель называет их только
-  потому, что они пришли из инструмента; аварийная заявка возвращает и телефон аварийно-диспетчерской службы.
-  Оператору: `docker compose exec tickets python3 -I /app/server.py list | set-status <номер> <статус>`.
-- **Голосовые** распознаёт `stt` (`stack/stt/server.py`, OpenAI-совместимый `/v1/audio/transcriptions`): сначала
-  Gemini Flash-Lite через LiteLLM (модель `gemini-3.5-flash-lite-stt`, свои лимиты 10 в минуту и 500 в день),
-  около 1–2 с на голосовое, русский и казахский как сказаны. Если LiteLLM не ответил, запасной faster-whisper
-  `large-v3-turbo` int8 на ВМ: он считает любое голосовое окном в 30 с (10–15 с даже на 3 с речи), четыре
-  голосовых подряд не укладывались в таймаут agents 60 с, казахский слабый. `STT_LLM_URL=` в `stack/.env` оставляет
-  голос жильцов на ВМ (только whisper). Уровень 1 (group-watcher) читает расшифровку из вложения и ждёт её до
+Настраиваются шагом `seller` вместе с продавцом.
+
+- **Голосовые** распознаёт `stt` (`stack/stt/server.py`, OpenAI-совместимый `/v1/audio/transcriptions`, только
+  stdlib): Gemini Flash-Lite через LiteLLM (модель `gemini-3.5-flash-lite-stt`, свои лимиты 10 в минуту и 500 в
+  день), русский и казахский как сказаны, вперемешку тоже. Если LiteLLM не ответил, `stt` отвечает 502 и голосовое
+  идёт без текста; локальной модели нет. Уровень 1 (group-watcher) читает расшифровку из вложения и ждёт её до
   30 с; «стоп» голосом тоже отказ.
-- **Фото и документы** читает Gemini Flash (`bootstrap.py vision`) с русским промптом про ЖКХ.
-- **Справочник УК** (`stack/agent/knowledge.md`) загружается в базу знаний agents (`bootstrap.py knowledge`),
-  бот ищет в ней через `search_knowledge`. Номера 112/101/103/104 настоящие, остальное тестовое.
-- Встроенные инструменты агентов ограничены явным списком (`handoff_to_human`, `private_note`, `set_labels`,
+- **Фото и документы** читает Gemini Flash (настройка `vision` продавца) с русским промптом.
+- Встроенные инструменты продавца ограничены явным списком (`handoff_to_human`, `private_note`, `set_labels`,
   `get_current_time`).
-- `stt` и `tickets` в сети `internal` без выхода в интернет; LiteLLM тоже в ней, так `stt` достаёт до Gemini.
+- `stt` в сети `internal` без выхода в интернет; LiteLLM тоже в ней, так `stt` достаёт до Gemini.
 
 ## Telegram
 
@@ -404,9 +396,7 @@ python3 -I stack/orchestrator/test_review.py                         # анал�
 python3 -I stack/tg-userbot/test_userbot.py                          # правила доступа userbot
 python3 -I stack/voice/test_ending.py                                # конец звонка, ru и kk
 python3 -I stack/voice/test_lead.py                                  # перезвон по заявке, время перезвона
-python3 -I stack/tickets/test_server.py                              # окно приёма показаний 20–25
-deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # бот поддержки, 14 сценариев
-deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py --seller'   # продавец, 16 сценариев
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # продавец, 16 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 12 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_group.py'          # живая группа, 4 сценария
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T voice python3 -I - < tests/live_call.py'   # звонки, 3
@@ -416,9 +406,9 @@ deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher py
 ```
 
 Сценарии идут через playground agents: та же модель, промпт, инструменты, база знаний и проверка фактов, что у
-живого бота. Playground не создаёт диалога Chatwoot, поэтому заявки из сценариев без телефона, а handoff только
-симулируется: прогон проверяет `customerMessage` handoff, как увидит жилец. Ответы продавца дополнительно
-проверяются на шаблонные ИИ-фразы, markdown и «я бот».
+живого продавца. Playground не создаёт диалога Chatwoot, handoff только симулируется: прогон проверяет
+`customerMessage` handoff, как его увидит человек. Ответы дополнительно проверяются на шаблонные ИИ-фразы,
+markdown и «я бот».
 
 `tests/live_dm.py` проверяет то, чего playground не видит: синтетический контакт `sim:…` пишет продавцу через
 inbox Telegram, как userbot, и прогон читает из Chatwoot ответы и время до первого из них, статус и метки
@@ -649,7 +639,7 @@ playbook.py …`): без аргументов показывает правил
 версии.
 
 **Langfuse** (свой, на ВМ, в облако Langfuse ничего не уходит): каждый вызов модели через LiteLLM (group-watcher,
-продавец, бот поддержки, эмбеддинги) с промптом, ответом, токенами и задержкой; каждый звонок одной трассой
+продавец, голосовые, эмбеддинги) с промптом, ответом, токенами и задержкой; каждый звонок одной трассой
 (`call-<id>` в сессии): разговор → реплики → Gemini Live, вызовы инструментов и их результаты.
 
 Платформа занимает около 12 ГБ лимитов памяти (ClickHouse 3 ГБ, Twenty 2.5 ГБ). Ночной бэкап включает базу Twenty;
@@ -692,7 +682,7 @@ group-watcher уже умеет оба пути, нужен только inbox.
 
 - `*.dump`: `pg_dump -Fc` баз Chatwoot (`chatwoot_production`), agents и Twenty;
 - `<сервис>.tgz`: SQLite group-watcher (потребности, предложения, отписки, воронка), voice (звонки, лиды, кампании),
-  tickets, orchestrator, tg-userbot. `deploy/vm/snapshot.py` копирует базы через backup API SQLite (запись в момент
+  orchestrator, tg-userbot. `deploy/vm/snapshot.py` копирует базы через backup API SQLite (запись в момент
   копии не рвёт файл) и сохраняет владельца и права каждого файла;
 - `chatwoot-storage.tgz`, `twenty-storage.tgz`: вложения (голосовые, фото) и файлы карточек.
 
@@ -727,7 +717,7 @@ deploy/ssh.sh 'bash /srv/salesbot/deploy/vm/restore-check.sh'    # послед�
    ```
 5. Тома: `docker compose create`, затем для каждого архива
    `gcloud storage cat $B/group-watcher.tgz | docker run --rm -i -v salesbot_gw_data:/data alpine tar -xz -C /data`
-   (voice → `salesbot_voice_data`, tickets → `salesbot_tickets_data`, orchestrator → `salesbot_orchestrator_data`,
+   (voice → `salesbot_voice_data`, orchestrator → `salesbot_orchestrator_data`,
    tg-userbot → `salesbot_tgu_data`, chatwoot-storage → `salesbot_cw_storage`, twenty-storage → `salesbot_twenty_storage`).
    tar от root восстанавливает владельцев.
 6. `docker compose up -d`, затем WhatsApp: новый QR в inbox; Telegram: заново вход userbot

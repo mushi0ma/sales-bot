@@ -380,8 +380,8 @@ class Intake(unittest.TestCase):
             p = self.payload(id=121, **dm)
             p["conversation"]["id"] = 78  # no offer of ours there
             self.assertEqual(w.intake(p), "ignored:individual")
-            p = self.payload(id=123, private=True, message_type="outgoing", content="Жилец сообщил о протечке",
-                             sender={"id": 3, "type": "agent_bot", "name": "ЖКХ ассистент"}, **dm)
+            p = self.payload(id=123, private=True, message_type="outgoing", content="Заметка другого бота",
+                             sender={"id": 3, "type": "agent_bot", "name": "Другой бот"}, **dm)
             p["conversation"]["id"] = 77
             self.assertNotEqual(w.intake(p), "lead", "another bot's note is not a sale handoff")
             p = self.payload(id=122, private=True, message_type="outgoing", content="Председатель, Астана, 100 кв.",

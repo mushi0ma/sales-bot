@@ -133,7 +133,7 @@ for dirpath, _, files in os.walk(sys.argv[1]):
             print(f"{name}/{t}|{n}")
 PY
 echo "SQLite"
-for svc in group-watcher voice tickets orchestrator tg-userbot; do
+for svc in group-watcher voice orchestrator tg-userbot; do
   mkdir -p "$work/sq/$svc"
   if ! { gs "$svc.tgz" > "$work/$svc.tgz" && tar -xzf "$work/$svc.tgz" -C "$work/sq/$svc"; }; then
     fail "$svc: archive unreadable"; continue
