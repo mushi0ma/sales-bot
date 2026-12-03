@@ -6,7 +6,11 @@ Steps (idempotent where possible; secrets go to ~/secrets/*.env with mode 600 an
   agents     first-run /setup of agents (token read from container logs), store admin credentials
   vault      agents vault entry for Gemini: the LiteLLM gateway (http://litellm:4000/v1, LITELLM_MASTER_KEY)
   connect    connect agents to Chatwoot (private docker network) and select the account
-  operator   Chatwoot: macro «🤖 Вернуть боту» + contact attribute «Тестировщик бота»
+  operator   Chatwoot: the operator's buttons (macros: «🤖 Вернуть боту», «🧪 Допустить к тестам», «👤 Роль: …»,
+             «📞 Позвонить: …» from voice/campaigns.json, «☎️ Звонки: …») + contact attributes «Тестировщик бота» and
+             «Звонки (кто отвечает)»
+  call-inbox CW_INBOX_ID agent|operator   who answers calls on a WhatsApp number when the contact has no policy
+             (VOICE_AGENT_INBOXES in stack/.env; numbers not listed ring for the operator)
   testers    testers <contact_id>...: tick «Тестировщик бота» (the bot answers only them)
   tg-userbot API inbox «Telegram (userbot)» for the tg-userbot service (a real account, the Telegram channel):
              writes CW_TGU_* (inbox identifier and id, webhook secret, account id, operator token) to stack/.env,
@@ -592,21 +596,44 @@ def cw_api(method, path, body=None):
 
 
 MACRO_NAME = "🤖 Вернуть боту"
+CALL_POLICY_ATTR = "salesbot_call_policy"  # watcher.py CALL_POLICY_ATTR; Chatwoot reads it on every WhatsApp call
+BUTTON_PREFIXES = ("🧪 ", "👤 ", "📞 ", "☎️ ")  # macros the 'operator' step owns besides MACRO_NAME
+
+
+def operator_buttons():
+    """[(macro name, command)]: each macro writes the command as a private note, group-watcher carries it out and
+    answers with a note (watcher.py button_command and call_command)."""
+    camp = json.loads((STACK / "voice" / "campaigns.json").read_text(encoding="utf-8"))
+    return ([("🧪 Допустить к тестам", "/tester on")]
+            + [(f"👤 Роль: {label}", f"/role {key}") for key, label in (
+                ("chairman", "председатель ОСИ"), ("council", "член совета"), ("uk", "УК"), ("owner", "собственник"),
+                ("resident", "жилец"))]
+            + [(f"📞 Позвонить: {v.get('title', k)}", f"/call {k}") for k, v in camp.items() if not k.startswith("_")]
+            + [("☎️ Звонки: берёт агент", "/calls agent"), ("☎️ Звонки: только оператор", "/calls operator"),
+               ("☎️ Звонки: отклонять", "/calls reject"), ("☎️ Звонки: как у номера", "/calls default")])
 
 
 def step_operator():
-    """Chatwoot side of the hand-back: the 'Вернуть боту' macro (unassign + pending: the bot answers the next message,
-    with the operator's replies in its memory) and the contact attribute that admits testers to the bot."""
+    """Chatwoot side of the operator's work: the 'Вернуть боту' macro (unassign + pending: the bot answers the next
+    message, with the operator's replies in its memory), the buttons (operator_buttons) and the contact attributes
+    that admit testers to the bot and say who answers a person's calls."""
     st, b = cw_api("GET", "/macros")
     macros = b.get("payload", b) if isinstance(b, dict) else (b if isinstance(b, list) else [])
-    actions = [{"action_name": "remove_assigned_agent", "action_params": []},
-               {"action_name": "change_status", "action_params": ["pending"]},
-               {"action_name": "add_private_note", "action_params": [
-                   "Диалог возвращён боту: он ответит на следующее сообщение жильца и помнит переписку с оператором."]}]
-    m = next((x for x in macros if x.get("name") == MACRO_NAME), None)
-    body = {"name": MACRO_NAME, "visibility": "global", "actions": actions}
-    st, r = cw_api("PATCH" if m else "POST", f"/macros/{m['id']}" if m else "/macros", body)
-    print(f"  macro '{MACRO_NAME}': HTTP {st} {'' if st < 300 else r}")
+    want = {MACRO_NAME: [{"action_name": "remove_assigned_agent", "action_params": []},
+                         {"action_name": "change_status", "action_params": ["pending"]},
+                         {"action_name": "add_private_note", "action_params": [
+                             "Диалог возвращён боту: он ответит на следующее сообщение жильца и помнит переписку с "
+                             "оператором."]}]}
+    want.update({name: [{"action_name": "add_private_note", "action_params": [cmd]}] for name, cmd in operator_buttons()})
+    for name, actions in want.items():
+        m = next((x for x in macros if x.get("name") == name), None)
+        body = {"name": name, "visibility": "global", "actions": actions}
+        st, r = cw_api("PATCH" if m else "POST", f"/macros/{m['id']}" if m else "/macros", body)
+        print(f"  macro '{name}': HTTP {st} {'' if st < 300 else r}")
+    for m in macros:  # a button that is no longer offered (a campaign removed): gone
+        if m.get("name", "").startswith(BUTTON_PREFIXES) and m["name"] not in want:
+            st, _ = cw_api("DELETE", f"/macros/{m['id']}")
+            print(f"  macro '{m['name']}': removed HTTP {st}")
     # Chatwoot's conversation list opens on "Open", but a conversation the bot is handling is "pending": with the
     # bot answering by itself the default view looks empty. Show every status to the admin.
     cw = read_env("chatwoot-admin.env")
@@ -627,6 +654,28 @@ def step_operator():
         print(f"  contact attribute '{TESTER_ATTR}': HTTP {st} {'' if st < 300 else r}")
     else:
         print(f"  contact attribute '{TESTER_ATTR}': exists")
+    if not any(d.get("attribute_key") == CALL_POLICY_ATTR for d in defs):
+        st, r = cw_api("POST", "/custom_attribute_definitions", {
+            "attribute_display_name": "Звонки (кто отвечает)", "attribute_key": CALL_POLICY_ATTR,
+            "attribute_display_type": "list", "attribute_values": ["Агент", "Оператор", "Отклонять"],
+            "attribute_model": "contact_attribute",
+            "attribute_description": "Кто отвечает на звонки человека в WhatsApp; пусто: как у номера. Кнопки «☎️ Звонки»"})
+        print(f"  contact attribute '{CALL_POLICY_ATTR}': HTTP {st} {'' if st < 300 else r}")
+    else:
+        print(f"  contact attribute '{CALL_POLICY_ATTR}': exists")
+
+
+def step_call_inbox(inbox_id, mode):
+    """Who answers calls on a WhatsApp number when the contact has no policy: the inbox ids in VOICE_AGENT_INBOXES
+    (stack/.env) go to the voice agent, every other number rings for the operator."""
+    if not (inbox_id.isdigit() and mode in ("agent", "operator")):
+        die("usage: call-inbox CW_INBOX_ID agent|operator")
+    cur = {i.strip() for i in (stack_env("VOICE_AGENT_INBOXES") or "").split(",") if i.strip()}
+    new = sorted((cur | {inbox_id}) if mode == "agent" else (cur - {inbox_id}), key=int)
+    set_stack_env({"VOICE_AGENT_INBOXES": ",".join(new)})
+    print(f"  calls with no contact policy: the voice agent on inbox(es) {', '.join(new) or 'none'}, "
+          "the operator's phone on every other number")
+    print("  next: docker compose up -d cw-rails cw-sidekiq group-watcher")
 
 
 def step_testers(ids):
@@ -875,6 +924,9 @@ if __name__ == "__main__":
         step_tg_outreach(sys.argv[2], sys.argv[3])
     elif cmd == "return-to-bot":
         return_to_bot(int(sys.argv[2]))
+    elif cmd == "call-inbox":
+        len(sys.argv) == 4 or die("usage: call-inbox CW_INBOX_ID agent|operator")
+        step_call_inbox(sys.argv[2], sys.argv[3])
     elif cmd == "testers":
         step_testers(sys.argv[2:] or die("usage: testers <contact_id>..."))
     elif cmd in STEPS:

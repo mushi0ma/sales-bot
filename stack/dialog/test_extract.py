@@ -131,6 +131,14 @@ class Extract(unittest.TestCase):
         p, changed = run(t, answer(apartments=57, apartments_quote="57 квартир"), since=2, known=known)
         self.assertEqual(changed, [], "the old message is not new")
 
+    def test_operator_role_stays(self):
+        """A role the operator set (/role) is not replaced by the person's words; their other facts still count."""
+        known = {"role": {"value": "CHAIRMAN", "quote": "", "message_id": None, "source": "operator", "by": "Оля"}}
+        t = dialog(("p", "Я просто жилец, дом Абая 10, 120 квартир"))
+        p, changed = run(t, answer(role="RESIDENT", role_quote="Я просто жилец", apartments=120,
+                                   apartments_quote="120 квартир"), known=known)
+        self.assertEqual((changed, p["role"]["value"], p["apartments"]["value"]), (["apartments"], "CHAIRMAN", 120))
+
     def test_same_value_is_no_change(self):
         known = {"role": {"value": "CHAIRMAN", "quote": "председатель", "message_id": 1}}
         t = dialog(("p", "председатель"), ("p", "Я же сказал, председатель"))

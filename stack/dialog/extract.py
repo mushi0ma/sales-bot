@@ -305,9 +305,12 @@ def validate(content, turns, since_id):
 
 
 def merge(known, found):
-    """(profile, changed field names). A found value replaces the known one when it differs."""
+    """(profile, changed field names). A found value replaces the known one when it differs, except a value the
+    operator set (source "operator", group-watcher /role): only the operator changes that."""
     profile, changed = dict(known or {}), []
     for f in FIELDS:
+        if (profile.get(f) or {}).get("source") == "operator":
+            continue
         if f in found and (profile.get(f) or {}).get("value") != found[f]["value"]:
             profile[f] = found[f]
             changed.append(f)

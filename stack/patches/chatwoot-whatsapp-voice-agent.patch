@@ -1,8 +1,8 @@
 diff --git a/app/services/whatsapp/session/backends/connector/backend.rb b/app/services/whatsapp/session/backends/connector/backend.rb
-index 92e980c..14a7b9e 100644
+index 92e980c..ae7c53c 100644
 --- a/app/services/whatsapp/session/backends/connector/backend.rb
 +++ b/app/services/whatsapp/session/backends/connector/backend.rb
-@@ -268,6 +268,16 @@ class Whatsapp::Session::Backends::Connector::Backend < Whatsapp::Session::Backe
+@@ -268,6 +268,21 @@ class Whatsapp::Session::Backends::Connector::Backend < Whatsapp::Session::Backe
      client.publish(command, timeout: DEFERRABLE_TIMEOUT)
    end
  
@@ -16,11 +16,16 @@ index 92e980c..14a7b9e 100644
 +    nil
 +  end
 +
++  def reject_call(command)
++    client.call(command)
++    nil
++  end
++
    def mark_unread(command)
      client.publish(command, timeout: DEFERRABLE_TIMEOUT)
    end
 diff --git a/app/services/whatsapp/session/facade.rb b/app/services/whatsapp/session/facade.rb
-index 76346ff..c778ab8 100644
+index 76346ff..d176ea4 100644
 --- a/app/services/whatsapp/session/facade.rb
 +++ b/app/services/whatsapp/session/facade.rb
 @@ -82,7 +82,8 @@ class Whatsapp::Session::Facade
@@ -33,7 +38,7 @@ index 76346ff..c778ab8 100644
        )
      )
    end
-@@ -215,8 +216,27 @@ class Whatsapp::Session::Facade
+@@ -215,8 +216,32 @@ class Whatsapp::Session::Facade
      { 'jid' => model::Address.phone(check.phone.presence || digits).to_jid, 'exists' => check.exists }
    end
  
@@ -41,6 +46,11 @@ index 76346ff..c778ab8 100644
 +  # the URL and answers on WhatsApp once it is open.
 +  def accept_call_with_stream(call_id, url)
 +    backend.accept_call(model::Commands::CallAccept.new(call_id: call_id, sdp: nil, stream: { 'url' => url }))
++  end
++
++  # Refuses a call that is ringing: `caller` is the offer's party (WhatsApp addresses the refusal to them).
++  def reject_call(call_id, caller)
++    backend.reject_call(model::Commands::CallReject.new(call_id: call_id, from: caller.address))
 +  end
 +
 +  # An outbound call the voice agent makes: the connector rings `phone` (digits only) and hands the voice
@@ -61,7 +71,7 @@ index 76346ff..c778ab8 100644
    def capability?(capability)
      channel.session_capabilities.include?(capability)
    end
-@@ -276,7 +296,8 @@ class Whatsapp::Session::Facade
+@@ -276,7 +301,8 @@ class Whatsapp::Session::Facade
      backend.connect(
        model::Commands::SessionConnect.new(
          pairing: mode, phone: channel.phone_number.to_s.delete('+'),
@@ -72,37 +82,104 @@ index 76346ff..c778ab8 100644
      )
    rescue Whatsapp::Session::Errors::Error
 diff --git a/app/services/whatsapp/session/inbound/handlers/call_offer.rb b/app/services/whatsapp/session/inbound/handlers/call_offer.rb
-index 96443e0..f3925aa 100644
+index 96443e0..29b8909 100644
 --- a/app/services/whatsapp/session/inbound/handlers/call_offer.rb
 +++ b/app/services/whatsapp/session/inbound/handlers/call_offer.rb
-@@ -11,11 +11,26 @@ class Whatsapp::Session::Inbound::Handlers::CallOffer < Whatsapp::Session::Inbou
+@@ -11,11 +11,75 @@ class Whatsapp::Session::Inbound::Handlers::CallOffer < Whatsapp::Session::Inbou
      return :ignored unless capability?(:calls)
      return :ignored if payload.from.blank?
  
 -    inbound::Locks.with_chat_lock(inbox, payload.from.source_id) { write_the_line }
 +    result = inbound::Locks.with_chat_lock(inbox, payload.from.source_id) { write_the_line }
-+    hand_to_voice_agent if result == :handled
++    act_on_policy if result == :handled
 +    result
    end
  
++  # salesbot: who answers. The contact's own policy (attribute salesbot_call_policy, set by the operator) wins;
++  # without one the inbox decides: the voice agent on the inboxes listed in WHATSAPP_VOICE_AGENT_INBOXES, the
++  # operator's phone on every other one, so a number added later (the operator's own) is never answered by the
++  # agent until somebody says so.
++  CALL_POLICY_ATTRIBUTE = 'salesbot_call_policy'
++  # What the call's line in the conversation says happened (the test account is in Russian).
++  DECISION_NOTE = { 'agent' => 'отвечает голосовой агент', 'operator' => 'звонит у оператора',
++                    'reject' => 'отклонён: политика контакта' }.freeze
++
    private
  
-+  # WHATSAPP_VOICE_AGENT_URL set: the voice agent takes every 1:1 voice call instead of the operator's phone.
++  def call_policy
++    @call_policy ||= case (@contact&.custom_attributes || {})[CALL_POLICY_ATTRIBUTE].to_s.strip.downcase
++                     when /\A(агент|agent)/ then 'agent'
++                     when /\A(оператор|operator)/ then 'operator'
++                     when /\A(отклон|reject)/ then 'reject'
++                     else agent_inbox? ? 'agent' : 'operator'
++                     end
++  end
++
++  def agent_inbox?
++    ENV.fetch('WHATSAPP_VOICE_AGENT_INBOXES', '').split(',').map(&:strip).include?(inbox.id.to_s)
++  end
++
++  # The policy as it can be carried out: no call id, no refusal and no agent; a video call or no voice agent
++  # configured, the phone rings.
++  def decision
++    return 'operator' if payload.call_id.blank?
++    return 'reject' if call_policy == 'reject'
++    return 'agent' if call_policy == 'agent' && !payload.video && ENV['WHATSAPP_VOICE_AGENT_URL'].present?
++
++    'operator'
++  end
++
++  # Said only where a policy is in play (a voice agent configured, or the call refused): elsewhere the line stays
++  # upstream's.
++  def decision_note
++    DECISION_NOTE[decision] if ENV['WHATSAPP_VOICE_AGENT_URL'].present? || decision != 'operator'
++  end
++
 +  # Outside the chat lock: the connector waits up to 5 s for the agent's socket. A failure leaves the call
 +  # ringing, which is what happens without an agent.
-+  def hand_to_voice_agent
-+    url = ENV.fetch('WHATSAPP_VOICE_AGENT_URL', '')
-+    return if url.blank? || payload.video || payload.call_id.blank?
++  def act_on_policy
++    case decision
++    when 'agent' then hand_to_voice_agent
++    when 'reject' then reject_call
++    else Rails.logger.info("[whatsapp] call #{payload.call_id} rings for the operator (policy #{call_policy})")
++    end
++  end
 +
-+    channel.provider_service.accept_call_with_stream(payload.call_id, url)
++  def hand_to_voice_agent
++    channel.provider_service.accept_call_with_stream(payload.call_id, ENV.fetch('WHATSAPP_VOICE_AGENT_URL'))
 +    Rails.logger.info("[whatsapp] call #{payload.call_id} handed to the voice agent")
 +  rescue StandardError => e
 +    Rails.logger.warn("[whatsapp] call #{payload.call_id} not handed to the voice agent: #{e.class}: #{e.message}")
 +  end
 +
++  def reject_call
++    channel.provider_service.reject_call(payload.call_id, payload.from)
++    Rails.logger.info("[whatsapp] call #{payload.call_id} rejected by the contact's policy")
++  rescue StandardError => e
++    Rails.logger.warn("[whatsapp] call #{payload.call_id} not rejected: #{e.class}: #{e.message}")
++  end
++
    # Prefixed, and not the raw call id: this shares a column with WhatsApp's message ids,
    # and the prefix is what keeps a call from ever being the target of an edit, a revoke
    # or a reaction that names the same string.
+@@ -33,6 +97,8 @@ class Whatsapp::Session::Inbound::Handlers::CallOffer < Whatsapp::Session::Inbou
+     contact = contact_inbox.contact
+     return :ignored if Whatsapp::BlockedSender.silenced?(contact, from_me: false)
+ 
++    @contact = contact
++
+     conversation = inbound::ConversationFinder.new(
+       inbox: inbox, contact: contact, contact_inbox: contact_inbox, occurred_at: occurred_at
+     ).perform
+@@ -49,7 +115,7 @@ class Whatsapp::Session::Inbound::Handlers::CallOffer < Whatsapp::Session::Inbou
+       # Blank when the call carried no id. The column is not unique, and a line with no
+       # id is better than dropping a call WhatsApp announced without one.
+       source_id: payload.call_id.presence && source_id,
+-      content: line_for(contact),
++      content: [line_for(contact), decision_note].compact.join(' · '),
+       created_at: occurred_at || Time.current
+     )
+   end
 diff --git a/app/services/whatsapp/session/model/commands.rb b/app/services/whatsapp/session/model/commands.rb
 index c4d420a..f432523 100644
 --- a/app/services/whatsapp/session/model/commands.rb

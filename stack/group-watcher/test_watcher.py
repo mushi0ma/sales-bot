@@ -483,6 +483,65 @@ class Intake(unittest.TestCase):
             w.cw, w.note, w._http, w.campaigns, w.quiet_for = old
         self.assertEqual(sum(1 for c in calls if c[0] == "POST"), 1, "only the first one rang")
 
+    def test_button_commands(self):
+        """The operator's macros: /role keeps a role the person's words do not replace, /tester ticks the
+        attribute, /calls sets or clears the call policy Chatwoot reads; none of them works in a group."""
+        calls, notes, events = [], [], []
+
+        class Fake:
+            def emit(self, type, contact_id, data=None, **kw):
+                events.append((type, contact_id, data))
+
+        old = (w.cw, w.note, w.EVENTS, w.CALL_AGENT_INBOXES)
+        w.cw = lambda method, path, body=None: calls.append((method, path, body)) or (200, {})
+        w.note, w.EVENTS, w.CALL_AGENT_INBOXES = (lambda conv, text: notes.append(text)), Fake(), {"2"}
+        dm = lambda text, **c: {"id": 600, "content": text, "sender": {"id": 4, "type": "user", "name": "Оля"},
+                                "conversation": {"id": 78, "inbox_id": 2, "group_type": "individual",
+                                                 "meta": {"sender": {"id": 8, "name": "B"}}, **c}}
+        try:
+            w.x("DELETE FROM profiles WHERE contact_id=8")
+            self.assertEqual(w.button_command(dm("/role chairman")), "role")
+            self.assertEqual(w.load_profile(8)["role"], {"value": "CHAIRMAN", "quote": "", "message_id": None,
+                                                         "source": "operator", "by": "Оля"})
+            self.assertIn(("PATCH", "/contacts/8", {"custom_attributes": {w.PROFILE_ATTR: "Роль: председатель ОСИ"}}),
+                          calls)
+            self.assertEqual(events[0][0], "profile.updated")
+            self.assertEqual((events[0][2]["role"], events[0][2]["quotes"]), ("CHAIRMAN", {}))
+            self.assertIn("оператор", events[0][2]["note"])
+            self.assertIn("председатель ОСИ", notes[-1])
+            self.assertEqual(w.button_command(dm("/role king")), "refused")
+            self.assertIn("/role chairman", notes[-1])
+            self.assertEqual(w.button_command(dm("/role chairman", group_type="group")), "refused:group")
+
+            self.assertEqual(w.button_command(dm("/tester on")), "tester")
+            self.assertEqual(calls[-1], ("PATCH", "/contacts/8", {"custom_attributes": {w.TESTER_ATTR: True}}))
+            self.assertTrue(w.q("SELECT 1 FROM testers WHERE contact_id=8"))
+            self.assertEqual(w.button_command(dm("/tester off")), "tester")
+            self.assertFalse(w.q("SELECT 1 FROM testers WHERE contact_id=8"))
+
+            self.assertEqual(w.button_command(dm("/calls operator")), "calls")
+            self.assertEqual(calls[-1], ("PATCH", "/contacts/8", {"custom_attributes": {w.CALL_POLICY_ATTR: "Оператор"}}))
+            self.assertIn("агент не берёт", notes[-1])
+            self.assertEqual(w.button_command(dm("/calls default")), "calls")
+            self.assertEqual(calls[-1], ("POST", "/contacts/8/destroy_custom_attributes",
+                                         {"custom_attributes": [w.CALL_POLICY_ATTR]}))
+            self.assertIn("как у номера: отвечает голосовой агент", notes[-1], "inbox 2 is an agent inbox")
+            self.assertEqual(w.button_command(dm("/calls default", inbox_id=5)), "calls")
+            self.assertIn("как у номера: звонят у оператора", notes[-1], "any other inbox: the operator's phone")
+            self.assertEqual(w.button_command(dm("/calls maybe")), "refused")
+
+            p = self.payload(id=601, content="/calls reject", private=True, message_type="outgoing",
+                             sender={"id": 4, "type": "user", "name": "Оля"}, group_type="individual")
+            spawned = []
+            old_spawn, w._spawn = w._spawn, lambda fn, *a: spawned.append(fn.__name__)
+            try:
+                self.assertEqual(w.intake(p), "button")
+            finally:
+                w._spawn = old_spawn
+            self.assertEqual(spawned, ["button_command"])
+        finally:
+            w.cw, w.note, w.EVENTS, w.CALL_AGENT_INBOXES = old
+
     def test_callbacks_tick(self):
         """A callback at the named time rings once through the same checks; busy lines wait for the next minute."""
         calls, notes = [], []

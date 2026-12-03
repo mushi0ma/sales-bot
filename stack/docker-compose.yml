@@ -33,9 +33,13 @@ x-cw-env: &cw-env
   SAFE_FETCH_PRIVATE_TARGETS: agents:3000,tg-userbot:8080,group-watcher:8080
   # Native WhatsApp connector (whatsmeow), embedded in Sidekiq.
   WHATSAPP_CONNECTOR_ENABLED: "true"
-  # WhatsApp calls to the test number go to the voice agent (stack/voice, patch chatwoot-whatsapp-voice-agent):
-  # the connector dials this stream on the docker network. Empty VOICE_AGENT_URL in .env turns it off.
+  # WhatsApp calls the voice agent takes (stack/voice, patch chatwoot-whatsapp-voice-agent): the connector dials this
+  # stream on the docker network. Empty VOICE_AGENT_URL in .env turns the agent off on every number.
   WHATSAPP_VOICE_AGENT_URL: ${VOICE_AGENT_URL-ws://voice:8090/wa}
+  # Who answers a call: the contact's policy (attribute salesbot_call_policy, the operator's «☎️ Звонки» macros),
+  # else the agent on these Chatwoot inbox ids and the operator's phone on every other number
+  # (`bootstrap.py call-inbox ID agent|operator` edits the list in .env).
+  WHATSAPP_VOICE_AGENT_INBOXES: ${VOICE_AGENT_INBOXES:-}
   # Call voice to WhatsApp's relays leaves through this UDP port (outbound; replies come back on it).
   WAC_CALLS_UDP_PORT: "40000"
   WAC_CALLS_PUBLIC_IP: ${PUBLIC_IP:-34.187.89.79}
@@ -218,6 +222,7 @@ services:
       PORTRAIT: ${GW_PORTRAIT:-testers}  # off | testers | all: portrait and buyer rating (profiling: mentor's call)
       HINTS: ${GW_HINTS:-testers}  # off | testers | all: hints for the operator (hints.py)
       OPERATOR_CONVERSATIONS: ${GW_OPERATOR_CONVERSATIONS:-}  # the operator's own chats with the bot: hints go there
+      CALL_AGENT_INBOXES: ${VOICE_AGENT_INBOXES:-}  # what «как у номера» means in the /calls answer
       CW_PUBLIC_URL: https://${PUBLIC_DOMAIN:?}
       # A handed-off private chat nobody answers goes back to the seller (agents API key: bootstrap.py group-watcher)
       AGENTS_KEY: ${GW_AGENTS_KEY:-}

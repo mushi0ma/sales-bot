@@ -665,7 +665,7 @@ def call_refusal(contact, attrs, campaign, known, now_utc, voice):
     if attrs.get(OPTOUT_ATTR) or q("SELECT 1 FROM optout WHERE contact_id=?", (contact["id"],)):
         return "человек написал «стоп», звонить нельзя"
     if not attrs.get(TESTER_ATTR):
-        return f"звоним только тестировщикам (атрибут контакта {TESTER_ATTR})"
+        return "звоним только тестировщикам: кнопка «🧪 Допустить к тестам» (макрос) или `/tester on`"
     if not (contact.get("phone_number") or "").strip("+"):
         return "у контакта нет номера"
     if quiet_for(now_utc, True):
@@ -752,6 +752,114 @@ def callbacks_tick():
             note(conv_id, f"📞 Перезваниваю, {asked}. Итог придёт заметкой после звонка." if status == "placed"
                  else f"📞 Перезвон не сделан ({asked}): {why}. Позвоните сами или `/call {c['campaign']}`.")
         log.info("callback %s conversation=%s %s: %s", key, conv_id, status, str(why)[:60])
+
+
+# ---------------------------------------------------------------- the operator's buttons
+# A Chatwoot macro (bootstrap.py operator) writes one of these as a private note in a person's conversation; the
+# answer is a private note too, so the conversation keeps who set what and when.
+ROLE_KEYS = {"chairman": "CHAIRMAN", "председатель": "CHAIRMAN", "council": "COUNCIL", "совет": "COUNCIL",
+             "uk": "UK", "ук": "UK", "owner": "OWNER", "собственник": "OWNER", "tenant": "TENANT",
+             "арендатор": "TENANT", "resident": "RESIDENT", "жилец": "RESIDENT"}
+# Read by Chatwoot on every WhatsApp call (patch chatwoot-whatsapp-voice-agent): the list values of the attribute.
+CALL_POLICY_ATTR = "salesbot_call_policy"
+CALL_POLICIES = {"agent": "Агент", "агент": "Агент", "operator": "Оператор", "оператор": "Оператор",
+                 "reject": "Отклонять", "отклонять": "Отклонять", "default": None, "сброс": None}
+# Inboxes whose calls the voice agent takes when the contact has no policy (Chatwoot's WHATSAPP_VOICE_AGENT_INBOXES).
+CALL_AGENT_INBOXES = {s.strip() for s in E("CALL_AGENT_INBOXES", "").split(",") if s.strip()}
+
+
+def button_command(p):
+    """/role KEY, /tester on|off, /calls agent|operator|reject|default in a private note of a person's (not a
+    group's) conversation. Returns a status; the operator reads the answer in a note."""
+    conv = p.get("conversation") or {}
+    conv_id = conv.get("id")
+    m = re.match(r"^\s*/(role|tester|calls)(?:\s+(\S+))?\s*$", p.get("content") or "", re.I)
+    if not m or not conv_id:
+        return "ignored"
+    cmd, arg = m.group(1).lower(), (m.group(2) or "").lower()
+    if conv.get("group_type") == "group":
+        note(conv_id, f"/{cmd} работает в личном диалоге с человеком, не в группе.")
+        return "refused:group"
+    contact = (conv.get("meta") or {}).get("sender") or {}
+    contact_id = contact.get("id") or (conv.get("contact_inbox") or {}).get("contact_id")
+    if not contact_id:
+        note(conv_id, "В этом диалоге нет контакта.")
+        return "refused"
+    if cmd == "role":
+        status = set_role(conv, contact, contact_id, arg, (p.get("sender") or {}).get("name") or "оператор", p.get("id"))
+    elif cmd == "tester":
+        status = set_tester(conv_id, contact_id, arg)
+    else:
+        status = set_call_policy(conv, contact_id, arg)
+    log.info("operator /%s %s conversation=%s contact=%s: %s", cmd, arg, conv_id, contact_id, status)
+    return status
+
+
+def set_role(conv, contact, contact_id, arg, by, message_id):
+    """The operator's role for the person: kept like a stated one (attribute, next step, card), but the person's
+    later words do not replace it (dialog/extract.py merge)."""
+    role = ROLE_KEYS.get(arg)
+    if not role:
+        note(conv["id"], "👤 Роль: " + ", ".join(f"`/role {k}`" for k in ROLE_KEYS if k.isascii()) + ".")
+        return "refused"
+    if opted_out(contact_id):
+        note(conv["id"], "👤 Человек написал «стоп»: о нём ничего не храним.")
+        return "refused"
+    known = load_profile(contact_id)
+    profile = {**known, "role": {"value": role, "quote": "", "message_id": None, "source": "operator", "by": by[:60]}}
+    info = {"inbox_id": conv.get("inbox_id"), "name": contact.get("name"), "phone": contact.get("phone_number")}
+    store_profile(contact_id, conv["id"], known, profile, ["role"], info, f"role:{message_id}",
+                  f"Роль выставил оператор: {by[:60]}")
+    note(conv["id"], f"👤 Роль: {dialogx.ROLE_LABEL[role]}. Выставил оператор, слова человека её не поменяют; "
+                     "другая роль: другой макрос «👤 Роль».")
+    return "role"
+
+
+def set_tester(conv_id, contact_id, arg):
+    on = {"": True, "on": True, "да": True, "off": False, "нет": False}.get(arg)
+    if on is None:
+        note(conv_id, "🧪 `/tester on` (допустить к тестам) или `/tester off` (убрать).")
+        return "refused"
+    st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {TESTER_ATTR: on}})
+    if st >= 300:
+        note(conv_id, f"🧪 Не получилось (Chatwoot HTTP {st}), попробуйте ещё раз.")
+        return "failed"
+    if on:
+        x("INSERT OR IGNORE INTO testers (contact_id, at) VALUES (?,?)", (contact_id, time.time()))
+    else:
+        x("DELETE FROM testers WHERE contact_id=?", (contact_id,))
+    note(conv_id, "🧪 Допущен к тестам: продавец отвечает ему в личке, кнопки «📞 Позвонить» работают." if on else
+         "🧪 Убран из тестов: продавец ему не отвечает, звонить ему нельзя.")
+    return "tester"
+
+
+def call_policy_text(value, inbox_id):
+    if value == "Агент":
+        return "отвечает голосовой агент (видеозвонки звонят у оператора)"
+    if value == "Оператор":
+        return "звонят у оператора, агент не берёт"
+    if value == "Отклонять":
+        return "отклоняются сразу"
+    return "как у номера: " + ("отвечает голосовой агент" if str(inbox_id) in CALL_AGENT_INBOXES
+                               else "звонят у оператора, агент не берёт")
+
+
+def set_call_policy(conv, contact_id, arg):
+    """Who answers the person's WhatsApp calls: Chatwoot reads the attribute on every call."""
+    if arg not in CALL_POLICIES:
+        note(conv["id"], "☎️ `/calls agent` (отвечает голосовой агент), `/calls operator` (звонят у оператора), "
+                         "`/calls reject` (отклонять), `/calls default` (как у номера).")
+        return "refused"
+    value = CALL_POLICIES[arg]
+    if value:
+        st, _ = cw("PATCH", f"/contacts/{contact_id}", {"custom_attributes": {CALL_POLICY_ATTR: value}})
+    else:
+        st, _ = cw("POST", f"/contacts/{contact_id}/destroy_custom_attributes", {"custom_attributes": [CALL_POLICY_ATTR]})
+    if st >= 300:
+        note(conv["id"], f"☎️ Не получилось (Chatwoot HTTP {st}), попробуйте ещё раз.")
+        return "failed"
+    note(conv["id"], f"☎️ Звонки этого человека в WhatsApp: {call_policy_text(value, conv.get('inbox_id'))}.")
+    return "calls"
 
 
 # ---------------------------------------------------------------- webhook intake
@@ -959,6 +1067,15 @@ def process_dialog(conv_id, info, call=None):
     if not changed:
         write_next(conv_id, known)  # the first message of a chat the person opened: the step is still news
         return []
+    st = store_profile(contact_id, conv_id, known, profile, changed, info, f"{conv_id}:{new[-1]['id']}")
+    log.info("profile contact=%s conversation=%s changed=%s stage=%s attribute HTTP %s", contact_id, conv_id,
+             ",".join(changed), dialog_stages.stage(profile), st)
+    return changed
+
+
+def store_profile(contact_id, conv_id, known, profile, changed, info, once, note_text=None):
+    """Keep a changed profile: the table, the contact attribute the seller and the operator read, the next step, the
+    card (profile.updated) and the stage events. Returns the attribute's HTTP status."""
     x("INSERT OR REPLACE INTO profiles (contact_id, data, updated_at) VALUES (?,?,?)",
       (contact_id, json.dumps(profile, ensure_ascii=False), time.time()))
     line = dialogx.summary(profile)
@@ -967,9 +1084,9 @@ def process_dialog(conv_id, info, call=None):
     value = lambda f: (profile.get(f) or {}).get("value")
     emit("profile.updated", contact_id, {
         "profile": line, "changed": changed, "role": value("role"), "stated_house": value("house"),
-        "apartments": value("apartments"), "quotes": {f: profile[f]["quote"] for f in changed},
-        "cw_conversation_id": conv_id, **channel_of(info.get("inbox_id"))},
-        name=info.get("name"), phone=info.get("phone"), once=f"profile:{conv_id}:{new[-1]['id']}")
+        "apartments": value("apartments"), "quotes": {f: profile[f]["quote"] for f in changed if profile[f].get("quote")},
+        "cw_conversation_id": conv_id, **({"note": note_text} if note_text else {}), **channel_of(info.get("inbox_id"))},
+        name=info.get("name"), phone=info.get("phone"), once=f"profile:{once}")
     # Level 2 (dialog/stages.py): the stage of the sale follows from the facts; becoming qualified moves the card
     offer = q("SELECT service FROM needs WHERE offer_conv_id=? ORDER BY id DESC LIMIT 1", (conv_id,))
     service = offer[0]["service"] if offer else None
@@ -978,9 +1095,7 @@ def process_dialog(conv_id, info, call=None):
                                "service": service, "service_name": service_name(service) if service else None,
                                "cw_conversation_id": conv_id, **channel_of(info.get("inbox_id"))},
              name=info.get("name"), phone=info.get("phone"), once=f"{typ}:{contact_id}:{conv_id}")
-    log.info("profile contact=%s conversation=%s changed=%s stage=%s attribute HTTP %s", contact_id, conv_id,
-             ",".join(changed), dialog_stages.stage(profile), st)
-    return changed
+    return st
 
 
 # ---------------------------------------------------------------- level 4: the seller's reply checked in code
@@ -1447,6 +1562,9 @@ def intake(p):
         if re.match(r"^\s*/call\b", text):
             threading.Thread(target=call_command, args=(p,), daemon=True).start()
             return "command"
+        if re.match(r"^\s*/(role|tester|calls)\b", text, re.I):
+            _spawn(button_command, p)  # the operator's macros (bootstrap.py operator) write these
+            return "button"
         if re.match(r"^\s*/rate\b", text, re.I) and conv.get("id"):
             # The operator's rating of the analyst's last review here (analyst layer 2): orchestrator/review.py
             # parses it, pairs it with the judge's score and answers with a note.
