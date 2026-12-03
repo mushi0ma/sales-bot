@@ -1,4 +1,4 @@
-# Public entry: HTTPS (Let's Encrypt) for Chatwoot only. The agents console is NOT published:
+# Public entry: HTTPS (Let's Encrypt) for Chatwoot and the operator panel. The agents console is NOT published:
 # reach it through IAP (deploy/ssh.sh -- -N -L 3100:127.0.0.1:3100). No access log: webhook paths carry tokens.
 {
 	admin off
@@ -9,6 +9,12 @@
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		-Server
+	}
+
+	# The operator panel (stack/panel). Chatwoot's own UI stays at / until the panel covers everything.
+	redir /panel /panel/ 308
+	handle /panel/* {
+		reverse_proxy panel:8080
 	}
 
 	handle {

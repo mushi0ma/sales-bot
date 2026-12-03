@@ -26,13 +26,14 @@
 | `stack/render-env.sh` | на ВМ собирает `stack/.env` (600) из Secret Manager через сервисный аккаунт ВМ, печатает только имена |
 | `stack/bootstrap.py` | настройка Chatwoot и agents по шагам (`python3 -I bootstrap.py` без аргументов печатает список) |
 | `stack/litellm/config.yaml` | модели Gemini и жёсткие лимиты rpm/rpd на каждую |
-| `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) только для Chatwoot |
+| `stack/caddy/Caddyfile` | HTTPS (Let's Encrypt) для Chatwoot и панели оператора (`/panel/`) |
+| `stack/panel/` | панель оператора поверх API Chatwoot: раскладка WhatsApp Web, дизайн-система Chatwoot (цвета, Inter, иконки Lucide, классы его компонентов перенесены в `src/ui`, `src/chatwoot`); Preact, Vite, Tailwind 3; статика в своём контейнере |
 | `stack/group-watcher/` | потребности в группах WhatsApp и Telegram → ответ в группе, предложение в личку (путь A), каталог услуг, датасет |
 | `stack/agent/` | промпт продавца (`seller-prompt.md`) и ответы на возражения (`seller-objections.md`) |
 | `stack/dialog/` | ядро диалога в коде, общее для чата и голоса: `extract.py` (уровень 1) роль, дом, число квартир из реплик человека, проверенные его словами; `stages.py` (2) стадия продажи; `policy.py` (3) следующий шаг, `tariff.py` расчёт цены для дома; `check.py` (4) проверка ответа продавца |
 | `stack/voice/` | голосовой агент: звонки в WhatsApp и обзвон от имени председателя ОСИ (`dial.sh`, `obzvon.py`, `campaigns.json`) |
 | `stack/stt/`, `stack/tg-userbot/` | распознавание голосовых, Telegram-userbot |
-| `stack/patches/` | наши патчи к vendor: эмбеддинги agents, внешняя проверка ответа agents (`group-watcher`), конец хода на передаче менеджеру, длина атрибутов в промпте и атрибуты как источник для проверки фактов, звонки WhatsApp голосовому агенту, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
+| `stack/patches/` | наши патчи к vendor: эмбеддинги agents, внешняя проверка ответа agents (`group-watcher`), конец хода на передаче менеджеру, длина атрибутов в промпте и атрибуты как источник для проверки фактов, звонки WhatsApp голосовому агенту по политике контакта и номера, звонок агента из диалога (`/call`), исходящий звонок со `stream`, группы Telegram в Chatwoot (`chatwoot-api-group-messages`) |
 | `stack/tests/` | сценарии продавца через настоящий конвейер agents, живая личка, группа и звонки |
 
 ## Что нужно на ноутбуке
@@ -96,7 +97,8 @@ Trafilatura теряет на этих страницах таблицу тар�
 
 | Что | Как | Health-check |
 |---|---|---|
-| Chatwoot (оператор) | `https://sales-bot.eknot.kz` (`PUBLIC_DOMAIN`); без него туннель `deploy/ssh.sh -- -N -L 3000:127.0.0.1:3000` и http://localhost:3000 | `curl -s localhost:3000/api` → 200 |
+| Панель оператора | `https://sales-bot.eknot.kz/panel/`, вход учётной записью Chatwoot | `tests/live_panel.py` |
+| Chatwoot (движок, его интерфейс для админа) | `https://sales-bot.eknot.kz` (`PUBLIC_DOMAIN`); без него туннель `deploy/ssh.sh -- -N -L 3000:127.0.0.1:3000` и http://localhost:3000 | `curl -s localhost:3000/api` → 200 |
 | agents (консоль, playground) | только туннель: `deploy/ssh.sh -- -N -L 3100:127.0.0.1:3100`, http://localhost:3100 | `curl -s localhost:3100/api/health` |
 | LiteLLM | только туннель: `deploy/ssh.sh -- -N -L 4000:127.0.0.1:4000`, ключ `LITELLM_MASTER_KEY` | `/health/liveliness` |
 | Twenty (карточки), Langfuse (трассы), Hatchet (события, запуски ролей) | только туннель: `deploy/ssh.sh -- -N -L 3300:127.0.0.1:3300 -L 3200:127.0.0.1:3200 -L 8888:127.0.0.1:8888`, затем http://localhost:3300, :3200, :8888; логины в `~/secrets/platform-admin.env` | `docker compose ps` → healthy |
@@ -159,8 +161,8 @@ agents `contactAuth` = атрибут контакта `salesbot_tester` («Те
 Остальным молча ничего (без копии и без handoff). В WhatsApp-группе агенты не пишут никогда: группы читает
 group-watcher.
 
-- Добавить тестировщика: Chatwoot → контакт → «Атрибуты контакта» → «Тестировщик бота» ✓, или
-  `python3 -I bootstrap.py testers <contact_id>...` (только явные id).
+- Добавить тестировщика: в диалоге с человеком «Макросы» → **🧪 Допустить к тестам**, или Chatwoot → контакт →
+  «Атрибуты контакта» → «Тестировщик бота» ✓, или `python3 -I bootstrap.py testers <contact_id>...` (только явные id).
 - Режим «молчит до `/teste`»: `AGENT_MODE=test python3 -I bootstrap.py seller`.
 - Открыть всем: `BOT_AUDIENCE=everyone python3 -I bootstrap.py seller` (любая личка, группы по-прежнему нет).
   С `testers` bootstrap после записи читает агента обратно: если гейт не включён, падает.
@@ -173,6 +175,16 @@ group-watcher.
 
 ## Оператор и бот
 
+- **Панель оператора:** `https://<домен>/panel/`, вход почтой и паролем Chatwoot; если в этом браузере уже открыт
+  Chatwoot, панель берёт его сессию. Слева номера (WhatsApp, Telegram), вкладки «Все / Личные / Группы», фильтры
+  «Непрочитанные», «Бот работает», «Без бота». Под чатом, где работают бот или оператор, метка: бот ведёт, бот читает,
+  ведёт оператор (без метки бот не допущен). Справа карточка контакта с кнопками: бот отвечает (да/нет), кто ведёт диалог
+  (бот/я), роль, входящие звонки, позвонить сейчас; у группы «бот читает / не читает» (метка `salesbot-watch`).
+  Кнопки пишут те же команды, что макросы ниже, и ждут ответа group-watcher. Ссылка на чат: `/panel/#c<номер
+  диалога>`. `/panel/?demo` показывает панель на выдуманных данных без сервера. Сборка и запуск на ВМ:
+  `docker compose build panel && docker compose up -d panel`; новый `caddy/Caddyfile` подхватывает
+  `docker compose restart caddy` (админка Caddy выключена). Разработка: `cd stack/panel && npm ci`,
+  `PANEL_DEV_TARGET=https://<домен> npm run dev` (запросы к API уходят на настоящий Chatwoot).
 - **Бот передал диалог** (`handoff_to_human`) или **оператор ответил публично** → диалог `open`, бот в нём молчит.
   Приватные заметки перехватом не считаются.
 - **Вернуть боту:** в диалоге Chatwoot → «Макросы» → **🤖 Вернуть боту** (снимает назначение, ставит `pending`).
@@ -184,6 +196,18 @@ group-watcher.
   agents (`GW_AGENTS_KEY`) создаёт `bootstrap.py group-watcher`; без него — только макрос, и бот ответит на
   следующее сообщение. Тот же ключ закрывает гонку после предложения: если человек ответил в 1–2 с, пока диалог
   был `open` (agents считает наше предложение ответом человека), после макроса бот отвечает и на это сообщение.
+- **Кнопки оператора** (`bootstrap.py operator`): макросы Chatwoot; из них же панель берёт роли и поводы звонка.
+  В интерфейсе Chatwoot: правая панель диалога → «Макросы» → ▶. Макрос пишет команду приватной заметкой, group-watcher выполняет её и отвечает заметкой, так в диалоге
+  остаётся, кто что поставил и когда. Те же команды можно написать заметкой руками.
+
+  | Макрос | Команда | Что делает |
+  |---|---|---|
+  | 🧪 Допустить к тестам | `/tester on` (`off` убирает) | галочка «Тестировщик бота»: продавец отвечает, звонить можно |
+  | 👤 Роль: председатель ОСИ, член совета, УК, собственник, жилец | `/role chairman` (`council`, `uk`, `owner`, `tenant`, `resident`) | роль в «Со слов человека», следующий шаг продавца, карточка; слова человека её больше не меняют |
+  | 📞 Позвонить: сбор голосов, взносы, перезвон по заявке | `/call votes` (`fees`, `lead`) | звонок голосового агента; отказ объясняется заметкой |
+  | ☎️ Звонки: берёт агент, только оператор, отклонять, как у номера | `/calls agent` (`operator`, `reject`, `default`) | кто отвечает на звонки этого человека в WhatsApp (ниже) |
+
+  Поводы звонка берутся из `voice/campaigns.json`: после правки файла снова `bootstrap.py operator`.
 - Диалог, который ведёт бот, имеет статус «Ожидающие» (pending). Список диалогов Chatwoot по умолчанию открыт
   на «Открытые»: `bootstrap.py operator` ставит администратору фильтр «Все», новым операторам переключить вручную.
 - Ротация токена бота: удалить Agent Bot в Chatwoot, затем `POST /api/v1/chatwoot/inboxes/<id>/reconnect` в agents.
@@ -399,6 +423,8 @@ python3 -I stack/voice/test_lead.py                                  # пере�
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/scenarios.py'            # продавец, 16 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_dm.py'             # живая личка, 12 сценариев
 deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_group.py'          # живая группа, 4 сценария
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_buttons.py'        # кнопки оператора, 8
+deploy/ssh.sh 'cd /srv/salesbot/stack && python3 -I tests/live_panel.py < /dev/null'   # панель: страница, API, живые события
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T voice python3 -I - < tests/live_call.py'   # звонки, 3
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T voice python3 -I - < tests/call_text.py'   # звонки текстом, 15
 deploy/ssh.sh 'cd /srv/salesbot/stack && docker compose exec -T group-watcher python3 -I /app/watcher.py eval /app/samples.json'
@@ -446,8 +472,19 @@ ru-RU). Тот же промпт по смыслу, что у продавца, 
   передаёт его голосом агенту по WebSocket `ws://voice:8090/wa` (16 кГц PCM, протокол `call.accept` со `stream` из
   `vendor/whatsapp-connector/contract/PROTOCOL.md`). В Chatwoot этого не было: патч
   `stack/patches/chatwoot-whatsapp-voice-agent.patch` при заданном `WHATSAPP_VOICE_AGENT_URL` подключает сессию с
-  `calls.answer` и отдаёт каждый звонок агенту. Голос к серверам WhatsApp идёт по UDP 40000 (исходящий). A-запись
-  для этого не нужна. Выключить: `VOICE_AGENT_URL=` в `stack/.env`, пересоздать `cw-sidekiq`.
+  `calls.answer`. Голос к серверам WhatsApp идёт по UDP 40000 (исходящий). A-запись для этого не нужна. Кто
+  отвечает, решает политика:
+  1. Политика контакта: атрибут «Звонки (кто отвечает)» (`salesbot_call_policy`: Агент, Оператор, Отклонять),
+     кнопки «☎️ Звонки». Действует на всех номерах.
+  2. Без неё номер: агент на inbox из `VOICE_AGENT_INBOXES` в `stack/.env` (сейчас `2`, тестовый номер), на любом
+     другом номере звонит телефон оператора. Новый номер (например, номер самого оператора) агент не берёт, пока
+     его не добавят: `bootstrap.py call-inbox <id> agent|operator`, затем
+     `docker compose up -d cw-rails cw-sidekiq group-watcher`.
+
+  Видеозвонок всегда звонит у оператора. Строка звонка в диалоге говорит, что произошло: «отвечает голосовой
+  агент», «звонит у оператора» или «отклонён: политика контакта». Выключить агента на всех номерах:
+  `VOICE_AGENT_URL=` в `stack/.env`, пересоздать `cw-rails` и `cw-sidekiq`. «Агент, если оператор не взял за N с»
+  пока нет: коннектор не сообщает, что звонок принят на телефоне.
 - **Исходящий звонок от имени председателя ОСИ** (обзвон: сбор голосов, напоминание о взносах). Коннектор звонит
   с тестового номера и отдаёт голос агенту, как при входящем. В коннекторе v0.9.0 исходящий звонок умел только
   браузерный WebRTC: патч `stack/patches/whatsapp-connector-outbound-stream.patch` добавляет `call.start` со
@@ -456,8 +493,8 @@ ru-RU). Тот же промпт по смыслу, что у продавца, 
   данные), промпт `stack/voice/prompt-outbound.md`, итог (`voted`, `will_pay`, `callback`, `refused`…) в таблице
   `outcomes`. Звонить только тем, кто согласился на тест; с 08:00 до 23:00 по Астане (`CALL_HOURS`):
   `deploy/ssh.sh 'cd /srv/salesbot/stack && voice/dial.sh +77011234567 votes Имя'`.
-- **Звонок из Chatwoot:** оператор пишет приватную заметку `/call votes` (или `/call fees`) в личном диалоге с
-  человеком, и помощник ему звонит. `/call` без повода перечисляет поводы. group-watcher звонит только
+- **Звонок из Chatwoot:** оператор жмёт макрос «📞 Позвонить: …» (или пишет приватную заметку `/call votes`) в
+  личном диалоге с человеком, и помощник ему звонит. `/call` без повода перечисляет поводы. group-watcher звонит только
   тестировщику, не после «стоп», с 08:00 до 23:00, при свободной линии и не сверх дневного лимита; ответ
   приходит заметкой в тот же диалог, итог звонка следом. Звонок ставит
   `POST …/conversations/:id/voice_agent_call` (`stack/patches/chatwoot-voice-agent-dial.patch`); сам эндпоинт тоже

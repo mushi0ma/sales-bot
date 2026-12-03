@@ -7,6 +7,7 @@ root="$(dirname "$here")"
 source "$here/gcp.env"
 rsync -rlptz --delete -e "$here/rsh" \
   --exclude '.env' --exclude '.env.*' --exclude '__pycache__/' --exclude '*.pyc' \
+  --exclude 'node_modules/' --exclude 'stack/panel/dist/' \
   --filter 'P stack/.env' \
   "$root/stack" "$root/deploy" "vm:$VM_ROOT/"
 echo "synced stack/ and deploy/ -> $GCP_VM:$VM_ROOT"

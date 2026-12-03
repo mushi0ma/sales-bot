@@ -1,0 +1,26 @@
+# Static files of the panel under /panel/. index.html is never cached (it names the hashed assets of the build).
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	root * /srv
+	header {
+		Content-Security-Policy "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' wss: ws:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		-Server
+	}
+	# Hashed build files: cached for good; a name that is not there is a 404, never the page.
+	handle /panel/assets/* {
+		@have file
+		header @have Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	handle {
+		header Cache-Control "no-cache"
+		try_files {path} /panel/index.html
+		file_server
+	}
+}
